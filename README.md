@@ -16,7 +16,13 @@ Escrita en Rust sobre Win32 puro (solo depende de `windows-sys`): ~200 KB de eje
 
 ## Configuración
 
-`%APPDATA%\navi\config.toml` (se crea comentado en el primer arranque). Desde el ícono de la bandeja: *Abrir configuración* / *Recargar configuración*.
+Clic en **⋯** en el globo del hada, *Configuración…* en el ícono de la bandeja, o abrir `navi.exe` otra vez:
+
+- **General**: lugar en la pantalla, tiempos de la alarma y los check-ins, duración de la pausa, vista previa.
+- **Mensajes** y **Botones**: todos los textos del hada (con `{min}`, `{n}`, `{max}`).
+- **Sonido**: 4 sonidos integrados (la campanita es la default) o un `.wav` propio, con volumen.
+
+Todo se guarda en `%APPDATA%\navi\config.toml`, que también se puede editar a mano (*Recargar configuración*).
 
 ## Compilar
 
