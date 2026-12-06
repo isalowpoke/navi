@@ -43,7 +43,10 @@ pub struct Config {
     /// Volumen en %, 0–100.
     pub sound_volume: u8,
     pub sound_file: String,
-    pub toast: bool,
+    /// Saludo del hada al iniciar sesión / desbloquear.
+    pub welcome: bool,
+    /// Minutos mínimos entre saludos.
+    pub welcome_gap_min: f64,
     pub overlay_position: Position,
 
     /// Modificadores que, junto con cualquier flecha, te meten al globo del hada.
@@ -131,7 +134,8 @@ impl Default for Config {
             sound_preset: 0,
             sound_volume: 100,
             sound_file: String::new(),
-            toast: true,
+            welcome: true,
+            welcome_gap_min: 30.0,
             overlay_position: Position::TopCenter,
             key_modifiers: "Ctrl+Shift".into(),
             hotkey_pause: "Ctrl+Alt+N".into(),
@@ -214,8 +218,9 @@ sound_preset = {preset}
 sound_volume = {vol}
 # WAV propio opcional (vacío = sonido integrado)
 sound_file = {file}
-# Notificación de Windows además del hada (solo en la alarma de inactividad)
-toast = {toast}
+# Saludo del hada al entrar a Windows o desbloquear, y minutos mínimos entre saludos
+welcome = {welcome}
+welcome_gap_min = {wgap}
 # Dónde flota el hada: top-center | center | top-left | top-right | bottom-left | bottom-right
 overlay_position = "{pos}"
 
@@ -255,7 +260,8 @@ hotkey_pause = {hk}
         preset = c.sound_preset,
         vol = c.sound_volume,
         file = q(&c.sound_file),
-        toast = c.toast,
+        welcome = c.welcome,
+        wgap = c.welcome_gap_min,
         pos = c.overlay_position.key(),
         mods = q(&c.key_modifiers),
         guard = c.answer_guard_ms,
@@ -352,7 +358,10 @@ pub fn parse(src: &str) -> (Config, Vec<String>) {
             "sound_preset" => num(v, &mut c.sound_preset),
             "sound_volume" => num(v, &mut c.sound_volume) && c.sound_volume <= 100,
             "sound_file" => set(&mut c.sound_file, v.to_string()),
-            "toast" => boolean(v, &mut c.toast),
+            "welcome" => boolean(v, &mut c.welcome),
+            "welcome_gap_min" => num(v, &mut c.welcome_gap_min),
+            // Ya no hay notificaciones de Windows: la clave vieja se ignora.
+            "toast" => true,
             // `overlay_corner` era el nombre anterior; se acepta por compatibilidad.
             "overlay_position" | "overlay_corner" => match Position::from_key(v) {
                 Some(p) => set(&mut c.overlay_position, p),
@@ -462,6 +471,10 @@ impl Config {
     /// Minutos de la pausa tal como los usa el motor (para el texto de los botones).
     pub fn break_minutes(&self) -> u64 {
         self.timing().break_ms / 60_000
+    }
+
+    pub fn welcome_gap_ms(&self) -> u64 {
+        ms(self.welcome_gap_min * 60_000.0)
     }
 
     pub fn notice_ms(&self) -> u64 {

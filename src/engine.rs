@@ -95,6 +95,8 @@ texts! {
     break_body, "msg_break_body", "Levántate, estira, toma agua. Te aviso en {min} min.";
     resume_title, "msg_resume_title", "Navi está de vuelta";
     resume_body, "msg_resume_body", "Terminó la pausa manual. ¡A enfocarse!";
+    welcome_title, "msg_welcome_title", "¡Hola de nuevo!";
+    welcome_body, "msg_welcome_body", "¿En qué nos enfocamos hoy?";
     btn_focused, "btn_focused", "Enfocado";
     btn_distracted, "btn_distracted", "Me distraje";
     btn_tired, "btn_tired", "Cansado: pausa";
@@ -132,7 +134,6 @@ pub enum Action {
     ShowPrompt { kind: PromptKind, title: String, body: String },
     HidePrompt,
     Sound,
-    Toast { title: String, body: String },
     /// Aviso informativo en el globo (sin botones), se cierra solo.
     Notice { title: String, body: String },
     Log { event: &'static str, detail: String },
@@ -369,8 +370,7 @@ impl Engine {
         let body = fill(&self.texts.alarm_body, &vars);
         vec![
             Action::Sound,
-            Action::ShowPrompt { kind: PromptKind::Idle, title: title.clone(), body: body.clone() },
-            Action::Toast { title, body },
+            Action::ShowPrompt { kind: PromptKind::Idle, title, body },
             Action::Log { event: "alarma", detail: format!("{n}") },
         ]
     }
@@ -656,11 +656,10 @@ mod tests {
     }
 
     #[test]
-    fn break_shows_notice_not_toast() {
+    fn break_shows_notice_in_bubble() {
         let mut e = Engine::new(t(), 1);
         let acts = e.start_break(0);
         assert!(acts.iter().any(|a| matches!(a, Action::Notice { .. })));
-        assert!(!acts.iter().any(|a| matches!(a, Action::Toast { .. })));
     }
 
     #[test]

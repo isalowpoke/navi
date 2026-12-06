@@ -24,6 +24,7 @@ use tray::{Tray, WM_TRAY};
 use win::{parse_hotkey, parse_key, parse_mods, wide, Tint};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -74,6 +75,11 @@ struct App {
     answer_keys: bool,
     today: stats::Today,
     taskbar_created: u32,
+    /// Sesión bloqueada (Win+L): el motor se congela; al desbloquear, saludo.
+    locked: bool,
+    last_welcome: Option<u64>,
+    /// Saludar en el próximo tick (después de que el motor limpie lo que quedó del bloqueo).
+    welcome_pending: bool,
 }
 
 thread_local! {
@@ -112,7 +118,8 @@ fn main() {
         let scale = GetDpiForSystem() as f32 / 96.0;
         overlay::create(hinst, hwnd, scale);
 
-        let (cfg, warnings) = config::load();
+        let first_run = !config::path().exists();
+        let (cfg, mut warnings) = config::load();
         let seed = now_ms() ^ (std::process::id() as u64) << 20;
         let tray = Tray::new(hwnd);
         let mut engine = Engine::new(cfg.timing(), seed);
@@ -128,15 +135,27 @@ fn main() {
             answer_keys: false,
             today: stats::Today::default(),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            locked: false,
+            last_welcome: None,
+            welcome_pending: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(state));
 
-        register_pause_hotkey();
+        // Arrancar con Windows: activado de entrada la primera vez; después, mantener la copia al día.
+        if first_run {
+            autostart::set(true);
+        } else {
+            autostart::refresh();
+        }
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+        warnings.extend(register_pause_hotkey());
         stats::log("inicio", "");
         if !warnings.is_empty() {
-            toast("Revisa config.toml", &warnings.join("\n"));
+            notice("Revisa la configuración", &warnings.join(" · "));
         } else {
-            toast("Navi está aquí", "Te aviso si te quedas absorto. Clic derecho en el ícono para opciones.");
+            // Arrancar con Windows = acabas de entrar al sistema.
+            welcome();
         }
 
         SetTimer(hwnd, TICK_TIMER, 1000, None);
@@ -151,6 +170,7 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        WTSUnRegisterSessionNotification(hwnd);
         stats::log("salida", "");
         APP.with(|a| a.borrow_mut().take()); // quita el ícono de la bandeja (Drop)
     }
@@ -175,7 +195,6 @@ fn apply(actions: Vec<Action>) {
                     play_sound(&c);
                 }
             }
-            Action::Toast { title, body } => toast(&title, &body),
             Action::Notice { title, body } => notice(&title, &body),
             Action::Log { event, detail } => {
                 stats::log(event, &detail);
@@ -273,12 +292,32 @@ fn open_settings() {
     settings::open(hinst, hwnd, cfg, scale);
 }
 
-fn toast(title: &str, body: &str) {
-    app(|a| {
-        if a.cfg.toast {
-            a.tray.toast(title, body);
+/// Aviso que no debe tapar una pregunta del motor: si hay un globo con botones, se omite.
+fn info(title: &str, body: &str) {
+    if !overlay::has_options() {
+        notice(title, body);
+    }
+}
+
+/// Saludo del hada al entrar al sistema (respeta el mínimo entre saludos).
+fn welcome() {
+    let now = now_ms();
+    let Some(Some(c)) = app(|a| {
+        let gap_ok = a.last_welcome.is_none_or(|t| now.saturating_sub(t) >= a.cfg.welcome_gap_ms());
+        if !a.cfg.welcome || !gap_ok || a.engine.is_paused() {
+            return None;
         }
-    });
+        a.last_welcome = Some(now);
+        Some(a.cfg.clone())
+    }) else {
+        return;
+    };
+    if overlay::has_options() {
+        return;
+    }
+    stats::log("bienvenida", "");
+    notice(&c.texts.welcome_title, &c.texts.welcome_body);
+    play_sound(&c);
 }
 
 fn refresh_tray() {
@@ -306,14 +345,15 @@ fn refresh_tray() {
 
 // ───────────── Hotkeys ─────────────
 
-fn register_pause_hotkey() {
-    let Some((hwnd, spec)) = app(|a| (a.hwnd, a.cfg.hotkey_pause.clone())) else { return };
+/// Devuelve un aviso si el atajo no se pudo registrar.
+fn register_pause_hotkey() -> Option<String> {
+    let (hwnd, spec) = app(|a| (a.hwnd, a.cfg.hotkey_pause.clone()))?;
     unsafe { UnregisterHotKey(hwnd, HK_PAUSE) };
     match parse_hotkey(&spec) {
-        Some((m, vk)) if unsafe { RegisterHotKey(hwnd, HK_PAUSE, m, vk) } != 0 => {}
+        Some((m, vk)) if unsafe { RegisterHotKey(hwnd, HK_PAUSE, m, vk) } != 0 => None,
         _ => {
             stats::log("hotkey_error", &spec);
-            toast("Atajo no disponible", &format!("No se pudo registrar {spec}. Cámbialo en config.toml."));
+            Some(format!("el atajo {spec} no está disponible"))
         }
     }
 }
@@ -533,27 +573,23 @@ fn on_command(cmd: usize, autostart_on: bool) {
 
 /// `quiet`: sin la notificación de "recargada" (al guardar desde la ventana de configuración).
 fn reload_config(quiet: bool) {
-    let (cfg, warnings) = config::load();
+    let (cfg, mut warnings) = config::load();
     app(|a| {
         a.engine.t = cfg.timing();
         a.engine.texts = cfg.texts.clone();
         a.cfg = cfg;
     });
-    register_pause_hotkey();
+    warnings.extend(register_pause_hotkey());
     if overlay::is_visible() {
         set_answer_keys(false);
         set_answer_keys(true);
     }
-    if warnings.is_empty() {
-        if quiet {
-            if !overlay::is_visible() {
-                notice("Configuración guardada", "Navi ya usa tus cambios.");
-            }
-        } else {
-            toast("Configuración recargada", "Listo.");
-        }
+    if !warnings.is_empty() {
+        info("Revisa la configuración", &warnings.join(" · "));
+    } else if quiet {
+        info("Configuración guardada", "Navi ya usa tus cambios.");
     } else {
-        toast("Revisa config.toml", &warnings.join("\n"));
+        info("Configuración recargada", "Listo.");
     }
 }
 
@@ -567,12 +603,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if app(|a| a.local_until.is_some_and(|t| now >= t)).unwrap_or(false) {
                 close_local();
             }
+            // Con la sesión bloqueada el motor no corre (nadie para avisarle). Al volver,
+            // el hueco se trata como una suspensión: sin "¡Volviste!", solo el saludo.
             let acts = app(|a| {
+                if a.locked {
+                    return Vec::new();
+                }
                 let sig = a.sampler.sample(&a.cfg);
                 a.engine.tick(now_ms(), sig)
             });
             if let Some(acts) = acts {
                 apply(acts);
+            }
+            if app(|a| core::mem::take(&mut a.welcome_pending)).unwrap_or(false) {
+                welcome();
+            }
+            0
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wp as u32 {
+                WTS_SESSION_LOCK => {
+                    app(|a| a.locked = true);
+                }
+                WTS_SESSION_UNLOCK | WTS_SESSION_LOGON => {
+                    app(|a| {
+                        a.locked = false;
+                        a.welcome_pending = true;
+                    });
+                }
+                _ => {}
             }
             0
         }

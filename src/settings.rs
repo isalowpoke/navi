@@ -48,6 +48,8 @@ const ID_BREAK: i32 = 107;
 const ID_TIMEOUT: i32 = 108;
 const ID_NOTICE: i32 = 109;
 const ID_PREVIEW: i32 = 110;
+const ID_AUTOSTART: i32 = 111;
+const ID_WELCOME: i32 = 112;
 
 /// Cajas de texto de mensajes y botones: ID_TEXT0 + índice en `Texts::KEYS`.
 const ID_TEXT0: i32 = 200;
@@ -59,13 +61,13 @@ const ID_VOLUME: i32 = 303;
 const ID_FILE: i32 = 304;
 const ID_BROWSE: i32 = 305;
 const ID_CLEAR: i32 = 306;
-const ID_TOAST: i32 = 307;
 
 const PAGES: [&str; 4] = ["General", "Mensajes", "Botones", "Sonido"];
 const VOLUMES: [u8; 4] = [100, 75, 50, 25];
 
 /// Filas de la página Mensajes: (situación, prefijo de clave).
-const MESSAGES: [(&str, &str); 7] = [
+const MESSAGES: [(&str, &str); 8] = [
+    ("Bienvenida al entrar a Windows", "msg_welcome"),
     ("Alarma de inactividad", "msg_alarm"),
     ("Check-in", "msg_checkin"),
     ("Volviste (después de irte un rato)", "msg_back"),
@@ -327,36 +329,41 @@ fn build() {
     // ── General ──
     let g = 0i8;
     let cx = X0 + 260.0;
-    let mut y = 24.0;
+    let step = 40.0;
+    let mut y = 20.0;
     let positions: Vec<&str> = Position::ALL.iter().map(|p| p.label()).collect();
     label("Lugar en la pantalla", g, y);
     combo(ID_POS, g, cx, y, 220.0, &positions);
-    y += 44.0;
+    y += step;
     label("Minutos sin actividad para la alarma", g, y);
     edit(ID_IDLE, g, cx, y, 90.0);
-    y += 44.0;
+    y += step;
     label("Repetir la alarma cada (segundos)", g, y);
     edit(ID_REPEAT, g, cx, y, 90.0);
-    y += 44.0;
+    y += step;
     label("Veces que suena la alarma", g, y);
     edit(ID_REPEATS, g, cx, y, 90.0);
-    y += 44.0;
+    y += step;
     add("BUTTON", "Preguntar de vez en cuando si sigues enfocado (check-in)", ID_CHECKINS, g, Kind::Toggle, X0, y, X1 - X0, ROW);
-    y += 44.0;
+    y += step;
     label("Check-in cada (minutos)", g, y);
     edit(ID_CK_EVERY, g, cx, y, 90.0);
     add("STATIC", "±", -1, g, Kind::Label, cx + 100.0, y, 20.0, ROW);
     edit(ID_CK_JITTER, g, cx + 122.0, y, 70.0);
-    y += 44.0;
+    y += step;
     label("Duración de la pausa (minutos)", g, y);
     edit(ID_BREAK, g, cx, y, 90.0);
-    y += 44.0;
+    y += step;
     label("El globo espera respuesta (segundos)", g, y);
     edit(ID_TIMEOUT, g, cx, y, 90.0);
-    y += 44.0;
+    y += step;
     label("Los avisos se cierran solos tras (seg)", g, y);
     edit(ID_NOTICE, g, cx, y, 90.0);
-    y += 52.0;
+    y += step;
+    add("BUTTON", "Iniciar Navi con Windows", ID_AUTOSTART, g, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += step;
+    add("BUTTON", "Saludarme al entrar a Windows o desbloquear", ID_WELCOME, g, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += step + 4.0;
     add("BUTTON", "Vista previa del globo", ID_PREVIEW, g, Kind::Button, X0, y, 210.0, 34.0);
 
     // ── Mensajes ──
@@ -365,7 +372,7 @@ fn build() {
         -1, m, Kind::Muted, X0, 14.0, X1 - X0, 24.0);
     let tw = 170.0;
     for (i, (name, prefix)) in MESSAGES.iter().enumerate() {
-        let y = 44.0 + i as f32 * 64.0;
+        let y = 40.0 + i as f32 * 57.0;
         add("STATIC", name, -1, m, Kind::Label, X0, y, X1 - X0, 22.0);
         edit(text_id(&format!("{prefix}_title")), m, X0, y + 24.0, tw);
         edit(text_id(&format!("{prefix}_body")), m, X0 + tw + 10.0, y + 24.0, X1 - X0 - tw - 10.0);
@@ -403,8 +410,6 @@ fn build() {
     y += 38.0;
     add("STATIC", "Si eliges un archivo, suena en lugar del integrado. El volumen aplica a los dos.",
         -1, s, Kind::Muted, X0, y, X1 - X0, 22.0);
-    y += 48.0;
-    add("BUTTON", "También mostrar notificación de Windows en la alarma", ID_TOAST, s, Kind::Toggle, X0, y, X1 - X0, ROW);
 
     // ── Pie ──
     add("STATIC", "", ID_STATUS, -1, Kind::Label, X0, FOOT_Y, X1 - X0 - 350.0, 36.0);
@@ -485,6 +490,9 @@ fn load(c: &Config, page: Option<usize>) {
         set_text(ID_BREAK, &num(c.break_min));
         set_text(ID_TIMEOUT, &num(c.prompt_timeout_sec));
         set_text(ID_NOTICE, &num(c.notice_sec));
+        // El arranque vive en el registro, no en config.toml. Al restablecer: activado.
+        set_toggle(ID_AUTOSTART, if page.is_some() { true } else { crate::autostart::is_enabled() });
+        set_toggle(ID_WELCOME, c.welcome);
     }
     for key in Texts::KEYS {
         if on(page_of_key(key) as usize) {
@@ -503,7 +511,6 @@ fn load(c: &Config, page: Option<usize>) {
             .unwrap_or(0);
         set_combo(ID_VOLUME, vi);
         set_text(ID_FILE, &c.sound_file);
-        set_toggle(ID_TOAST, c.toast);
     }
 }
 
@@ -531,6 +538,7 @@ fn read() -> Result<Config, Invalid> {
     c.break_min = read_num(ID_BREAK, "Duración de la pausa", 1.0, 240.0)?;
     c.prompt_timeout_sec = read_num(ID_TIMEOUT, "Espera del globo", 5.0, 3600.0)?;
     c.notice_sec = read_num(ID_NOTICE, "Duración de los avisos", 2.0, 600.0)?;
+    c.welcome = get_toggle(ID_WELCOME);
     for key in Texts::KEYS {
         let id = text_id(key);
         let v = get_text(id).trim().to_string();
@@ -545,7 +553,6 @@ fn read() -> Result<Config, Invalid> {
     c.sound_preset = get_combo(ID_PRESET).min(sound::PRESETS.len() - 1) as u8;
     c.sound_volume = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
     c.sound_file = get_text(ID_FILE).trim().to_string();
-    c.toast = get_toggle(ID_TOAST);
     Ok(c)
 }
 
@@ -636,7 +643,7 @@ fn on_command(id: i32, code: u32) {
         return;
     }
     match id {
-        ID_CHECKINS | ID_SOUND | ID_TOAST => set_toggle(id, !get_toggle(id)),
+        ID_CHECKINS | ID_SOUND | ID_AUTOSTART | ID_WELCOME => set_toggle(id, !get_toggle(id)),
         ID_PLAY => {
             let preset = get_combo(ID_PRESET) as u8;
             let vol = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
@@ -665,6 +672,12 @@ fn on_command(id: i32, code: u32) {
         ID_CANCEL => close(),
         ID_SAVE => {
             let Some(c) = read_or_complain() else { return };
+            let want = get_toggle(ID_AUTOSTART);
+            if want != crate::autostart::is_enabled() && !crate::autostart::set(want) {
+                show_page(0);
+                status("No se pudo cambiar el inicio con Windows.", true);
+                return;
+            }
             match config::save(&c) {
                 Ok(()) => {
                     let main = with(|s| s.main).unwrap_or(null_mut());
