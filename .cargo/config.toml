@@ -1,0 +1,8 @@
+# Manifiesto incrustado que activa Common Controls v6 (controles con tema moderno,
+# necesario para el combo oscuro de la ventana de configuración).
+# Va aquí y no en build.rs porque Smart App Control bloquea los build scripts.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "link-arg=/MANIFEST:EMBED",
+    "-C", "link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'",
+]

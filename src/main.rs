@@ -8,6 +8,7 @@ mod autostart;
 mod config;
 mod engine;
 mod overlay;
+mod settings;
 mod signals;
 mod sound;
 mod stats;
@@ -16,7 +17,7 @@ mod win;
 
 use config::Config;
 use core::ptr::null_mut;
-use engine::{options, Action, Engine, Mode, PromptKind};
+use engine::{fill, options, Action, Engine, Mode, PromptKind};
 use signals::{now_ms, Sampler, Why};
 use std::cell::RefCell;
 use tray::{Tray, WM_TRAY};
@@ -32,6 +33,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TICK_TIMER: usize = 1;
+/// Otra copia de navi.exe pide abrir la configuración (abrir Navi de nuevo = abrir su configuración).
+const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
 
 // Hotkeys.
 const HK_PAUSE: i32 = 1;
@@ -53,6 +56,7 @@ const CMD_BREAK: usize = 131;
 const CMD_OPEN_CONFIG: usize = 140;
 const CMD_RELOAD: usize = 141;
 const CMD_OPEN_STATS: usize = 142;
+const CMD_SETTINGS: usize = 143;
 const CMD_AUTOSTART: usize = 150;
 const CMD_EXIT: usize = 199;
 
@@ -65,6 +69,8 @@ struct App {
     sampler: Sampler,
     tray: Tray,
     prompt: Option<PromptKind>,
+    /// Globo "local" (aviso o vista previa) visible hasta este instante: responderlo solo lo cierra.
+    local_until: Option<u64>,
     answer_keys: bool,
     today: stats::Today,
     taskbar_created: u32,
@@ -87,6 +93,11 @@ fn main() {
         let mutex_name = wide("Local\\NaviFocusCompanion");
         let _mutex = CreateMutexW(core::ptr::null(), 0, mutex_name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(wide("NaviMain").as_ptr(), core::ptr::null());
+            if !other.is_null() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(other, WM_OPEN_SETTINGS, 0, 0);
+            }
             return;
         }
 
@@ -104,13 +115,16 @@ fn main() {
         let (cfg, warnings) = config::load();
         let seed = now_ms() ^ (std::process::id() as u64) << 20;
         let tray = Tray::new(hwnd);
+        let mut engine = Engine::new(cfg.timing(), seed);
+        engine.texts = cfg.texts.clone();
         let state = App {
             hwnd,
-            engine: Engine::new(cfg.timing(), seed),
+            engine,
             cfg,
             sampler: Sampler::new(),
             tray,
             prompt: None,
+            local_until: None,
             answer_keys: false,
             today: stats::Today::default(),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -129,6 +143,11 @@ fn main() {
 
         let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Tab / Enter / Esc en la ventana de configuración.
+            let sh = settings::hwnd();
+            if !sh.is_null() && IsDialogMessageW(sh, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -145,19 +164,19 @@ fn apply(actions: Vec<Action>) {
             Action::ShowPrompt { kind, title, body } => show_prompt(kind, &title, &body),
             Action::HidePrompt => {
                 overlay::hide();
-                app(|a| a.prompt = None);
+                app(|a| {
+                    a.prompt = None;
+                    a.local_until = None;
+                });
                 set_answer_keys(false);
             }
             Action::Sound => {
-                if let Some((on, file)) = app(|a| (a.cfg.sound, a.cfg.sound_file.clone())) {
-                    if on {
-                        // Que el medidor de audio no tome la campanita como "video sonando".
-                        app(|a| a.sampler.own_sound_played());
-                        sound::play(&file);
-                    }
+                if let Some(c) = app(|a| a.cfg.clone()) {
+                    play_sound(&c);
                 }
             }
             Action::Toast { title, body } => toast(&title, &body),
+            Action::Notice { title, body } => notice(&title, &body),
             Action::Log { event, detail } => {
                 stats::log(event, &detail);
                 app(|a| a.today.record(event, &detail));
@@ -167,20 +186,91 @@ fn apply(actions: Vec<Action>) {
     refresh_tray();
 }
 
+fn play_sound(c: &Config) {
+    if c.sound {
+        // Que el medidor de audio no tome la campanita como "video sonando".
+        app(|a| a.sampler.own_sound_played());
+        sound::play(c.sound_preset, c.sound_volume, &c.sound_file);
+    }
+}
+
+fn labels_for(kind: PromptKind, c: &Config) -> Vec<String> {
+    options(kind).iter().map(|a| c.texts.label(*a, c.break_minutes())).collect()
+}
+
 fn show_prompt(kind: PromptKind, title: &str, body: &str) {
-    let Some((guard, position, hint)) = app(|a| {
+    let Some((guard, position, hint, labels)) = app(|a| {
         a.prompt = Some(kind);
+        a.local_until = None;
         let c = &a.cfg;
         let hint = format!("{} + flecha para responder con el teclado", c.key_modifiers);
-        (c.answer_guard_ms, c.overlay_position, hint)
+        (c.answer_guard_ms, c.overlay_position, hint, labels_for(kind, c))
     }) else {
         return;
     };
-    let labels: Vec<&str> = options(kind).iter().map(|(_, l)| *l).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     // Todos los globos con el mismo estilo tranquilo del check-in (sin naranja de alarma).
     let tint = Tint::Active;
     overlay::show(overlay::Content { title, body, options: &labels, hint: &hint, tint, guard_ms: guard, position });
     set_answer_keys(true);
+}
+
+/// Aviso en el globo (sin botones). Se cierra solo, con un clic o con mod + flecha.
+fn notice(title: &str, body: &str) {
+    let now = now_ms();
+    let Some((position, hint)) = app(|a| {
+        a.prompt = None;
+        a.local_until = Some(now + a.cfg.notice_ms());
+        let hint = format!("Clic o {} + flecha para cerrar", a.cfg.key_modifiers);
+        (a.cfg.overlay_position, hint)
+    }) else {
+        return;
+    };
+    overlay::show(overlay::Content { title, body, options: &[], hint: &hint, tint: Tint::Active, guard_ms: 0, position });
+    set_answer_keys(true);
+}
+
+/// Vista previa desde la configuración: un check-in de ejemplo con los valores aún sin guardar.
+fn preview(c: &Config) {
+    let vars = [("min", 25), ("n", 1), ("max", c.alarm_max_repeats as u64)];
+    let title = fill(&c.texts.checkin_title, &vars);
+    let body = fill(&c.texts.checkin_body, &vars);
+    let labels = labels_for(PromptKind::CheckIn, c);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let hint = format!("Vista previa · {} + flecha para probar el teclado", c.key_modifiers);
+    // Ocultar primero para que aparezca en la posición nueva.
+    overlay::hide();
+    set_answer_keys(false);
+    let now = now_ms();
+    app(|a| {
+        a.prompt = None;
+        a.local_until = Some(now + c.notice_ms().max(10_000));
+    });
+    overlay::show(overlay::Content {
+        title: &title,
+        body: &body,
+        options: &labels,
+        hint: &hint,
+        tint: Tint::Active,
+        guard_ms: 0,
+        position: c.overlay_position,
+    });
+    set_answer_keys(true);
+    play_sound(c);
+}
+
+/// Cierra un aviso o una vista previa (sin pasar por el motor).
+fn close_local() {
+    overlay::hide();
+    app(|a| a.local_until = None);
+    set_answer_keys(false);
+}
+
+fn open_settings() {
+    let Some((hwnd, cfg)) = app(|a| (a.hwnd, a.cfg.clone())) else { return };
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let hinst = unsafe { GetModuleHandleW(core::ptr::null()) };
+    settings::open(hinst, hwnd, cfg, scale);
 }
 
 fn toast(title: &str, body: &str) {
@@ -277,12 +367,16 @@ fn on_hotkey(id: i32) {
                 let paused = app(|a| (a.engine.is_paused(), a.cfg.hotkey_pause.clone()));
                 if let Some((p, hk)) = paused {
                     if p {
-                        toast("Navi en pausa", &format!("{HOTKEY_PAUSE_MIN} min. {hk} para reanudar."));
+                        notice("Navi en pausa", &format!("{HOTKEY_PAUSE_MIN} min. {hk} para reanudar."));
                     } else {
-                        toast("Navi reanudada", "¡A enfocarse!");
+                        notice("Navi reanudada", "¡A enfocarse!");
                     }
                 }
             }
+        }
+        // En un aviso (sin botones), mod + cualquier flecha lo cierra directo.
+        HK_LEFT | HK_RIGHT | HK_UP | HK_DOWN if overlay::is_visible() && !overlay::has_options() => {
+            close_local();
         }
         // Mod + flecha: entra al globo del hada (o, si ya estás dentro, mueve la selección).
         HK_LEFT => {
@@ -302,7 +396,7 @@ fn answer(idx: usize) {
     let now = now_ms();
     let acts = app(|a| {
         let kind = a.prompt?;
-        let (ans, _) = *options(kind).get(idx)?;
+        let ans = *options(kind).get(idx)?;
         Some(a.engine.answer(now, ans))
     })
     .flatten();
@@ -351,7 +445,8 @@ fn show_menu() {
         add(menu, MF_STRING, CMD_CHECKIN, "Check-in ahora");
         add(menu, MF_STRING, CMD_BREAK, "Tomar pausa corta");
         add(menu, MF_SEPARATOR, 0, "");
-        add(menu, MF_STRING, CMD_OPEN_CONFIG, "Abrir configuración");
+        add(menu, MF_STRING, CMD_SETTINGS, "Configuración…");
+        add(menu, MF_STRING, CMD_OPEN_CONFIG, "Abrir archivo de configuración");
         add(menu, MF_STRING, CMD_RELOAD, "Recargar configuración");
         add(menu, MF_STRING, CMD_OPEN_STATS, "Abrir registro (events.csv)");
         add(menu, MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED }, CMD_AUTOSTART, "Iniciar con Windows");
@@ -405,8 +500,12 @@ fn on_command(cmd: usize, autostart_on: bool) {
             tray::open(&config::path());
             None
         }
+        CMD_SETTINGS => {
+            open_settings();
+            None
+        }
         CMD_RELOAD => {
-            reload_config();
+            reload_config(false);
             None
         }
         CMD_OPEN_STATS => {
@@ -432,10 +531,12 @@ fn on_command(cmd: usize, autostart_on: bool) {
     refresh_tray();
 }
 
-fn reload_config() {
+/// `quiet`: sin la notificación de "recargada" (al guardar desde la ventana de configuración).
+fn reload_config(quiet: bool) {
     let (cfg, warnings) = config::load();
     app(|a| {
         a.engine.t = cfg.timing();
+        a.engine.texts = cfg.texts.clone();
         a.cfg = cfg;
     });
     register_pause_hotkey();
@@ -444,7 +545,13 @@ fn reload_config() {
         set_answer_keys(true);
     }
     if warnings.is_empty() {
-        toast("Configuración recargada", "Listo.");
+        if quiet {
+            if !overlay::is_visible() {
+                notice("Configuración guardada", "Navi ya usa tus cambios.");
+            }
+        } else {
+            toast("Configuración recargada", "Listo.");
+        }
     } else {
         toast("Revisa config.toml", &warnings.join("\n"));
     }
@@ -455,6 +562,11 @@ fn reload_config() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER if wp == TICK_TIMER => {
+            // Avisos y vistas previas se cierran solos.
+            let now = now_ms();
+            if app(|a| a.local_until.is_some_and(|t| now >= t)).unwrap_or(false) {
+                close_local();
+            }
             let acts = app(|a| {
                 let sig = a.sampler.sample(&a.cfg);
                 a.engine.tick(now_ms(), sig)
@@ -469,12 +581,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         overlay::WM_OVERLAY => {
+            let local = app(|a| a.local_until.is_some()).unwrap_or(false);
             match wp {
+                overlay::OV_SETTINGS => open_settings(),
+                overlay::OV_ANSWER | overlay::OV_DISMISS if local => close_local(),
                 overlay::OV_ANSWER => answer(lp as usize),
                 overlay::OV_DISMISS => {
                     if let Some(acts) = app(|a| a.engine.dismiss(now_ms())) {
                         apply(acts);
                     }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_OPEN_SETTINGS => {
+            open_settings();
+            0
+        }
+        settings::WM_SETTINGS => {
+            match wp {
+                settings::SET_SAVED => reload_config(true),
+                settings::SET_PREVIEW if lp != 0 => {
+                    let c = *Box::from_raw(lp as *mut Config);
+                    preview(&c);
                 }
                 _ => {}
             }

@@ -36,20 +36,95 @@ impl Answer {
 }
 
 /// Opciones de respuesta para cada tipo de pregunta (en orden: 1, 2, 3).
-pub fn options(kind: PromptKind) -> &'static [(Answer, &'static str)] {
+pub fn options(kind: PromptKind) -> &'static [Answer] {
     match kind {
-        PromptKind::Idle => &[
-            (Answer::Distracted, "Me distraje"),
-            (Answer::Tired, "Cansado: pausa"),
-            (Answer::Thinking, "Pensando"),
-        ],
-        PromptKind::CheckIn => &[
-            (Answer::Focused, "Enfocado"),
-            (Answer::Distracted, "Me distraje"),
-            (Answer::Tired, "Cansado: pausa"),
-        ],
-        PromptKind::BreakOver => &[(Answer::Back, "¡Vamos!"), (Answer::MoreBreak, "5 min más")],
+        PromptKind::Idle => &[Answer::Distracted, Answer::Tired, Answer::Thinking],
+        PromptKind::CheckIn => &[Answer::Focused, Answer::Distracted, Answer::Tired],
+        PromptKind::BreakOver => &[Answer::Back, Answer::MoreBreak],
     }
+}
+
+/// Define `Texts` (todos los textos que el usuario puede personalizar) a partir de una sola tabla:
+/// campo, clave en config.toml y texto por defecto.
+macro_rules! texts {
+    ($($field:ident, $key:literal, $default:literal;)*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Texts {
+            $(pub $field: String,)*
+        }
+
+        impl Default for Texts {
+            fn default() -> Self {
+                Texts { $($field: $default.into(),)* }
+            }
+        }
+
+        impl Texts {
+            /// Claves de config.toml, en orden.
+            pub const KEYS: &'static [&'static str] = &[$($key),*];
+
+            pub fn get(&self, key: &str) -> Option<&String> {
+                match key {
+                    $($key => Some(&self.$field),)*
+                    _ => None,
+                }
+            }
+
+            pub fn get_mut(&mut self, key: &str) -> Option<&mut String> {
+                match key {
+                    $($key => Some(&mut self.$field),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+texts! {
+    alarm_title, "msg_alarm_title", "¡Hey, escucha!";
+    alarm_body, "msg_alarm_body", "Llevas {min} min sin actividad. ¿Sigues ahí? ({n}/{max})";
+    checkin_title, "msg_checkin_title", "¡Hey! Check-in";
+    checkin_body, "msg_checkin_body", "Llevas {min} min en lo tuyo. ¿Sigues enfocado?";
+    back_title, "msg_back_title", "¡Volviste!";
+    back_body, "msg_back_body", "¿Qué pasó mientras no estabas?";
+    there_title, "msg_there_title", "¡Ahí estás!";
+    there_body, "msg_there_body", "¿Qué pasó?";
+    breakover_title, "msg_breakover_title", "¡Se acabó la pausa!";
+    breakover_body, "msg_breakover_body", "¿Volvemos al foco?";
+    break_title, "msg_break_title", "Pausa corta";
+    break_body, "msg_break_body", "Levántate, estira, toma agua. Te aviso en {min} min.";
+    resume_title, "msg_resume_title", "Navi está de vuelta";
+    resume_body, "msg_resume_body", "Terminó la pausa manual. ¡A enfocarse!";
+    btn_focused, "btn_focused", "Enfocado";
+    btn_distracted, "btn_distracted", "Me distraje";
+    btn_tired, "btn_tired", "Cansado: pausa";
+    btn_thinking, "btn_thinking", "Pensando";
+    btn_back, "btn_back", "¡Vamos!";
+    btn_more, "btn_more", "{min} min más";
+}
+
+impl Texts {
+    /// Texto del botón; `{min}` = duración de la pausa.
+    pub fn label(&self, a: Answer, break_min: u64) -> String {
+        let t = match a {
+            Answer::Focused => &self.btn_focused,
+            Answer::Distracted => &self.btn_distracted,
+            Answer::Tired => &self.btn_tired,
+            Answer::Thinking => &self.btn_thinking,
+            Answer::Back => &self.btn_back,
+            Answer::MoreBreak => &self.btn_more,
+        };
+        fill(t, &[("min", break_min)])
+    }
+}
+
+/// Reemplaza `{nombre}` por su valor.
+pub fn fill(tpl: &str, vars: &[(&str, u64)]) -> String {
+    let mut s = tpl.to_string();
+    for (k, v) in vars {
+        s = s.replace(&format!("{{{k}}}"), &v.to_string());
+    }
+    s
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +133,8 @@ pub enum Action {
     HidePrompt,
     Sound,
     Toast { title: String, body: String },
+    /// Aviso informativo en el globo (sin botones), se cierra solo.
+    Notice { title: String, body: String },
     Log { event: &'static str, detail: String },
 }
 
@@ -117,6 +194,7 @@ const SLEEP_GAP_MS: u64 = 60_000;
 
 pub struct Engine {
     pub t: Timing,
+    pub texts: Texts,
     pub mode: Mode,
     pub suppressed: bool,
     last_tick: Option<u64>,
@@ -129,6 +207,7 @@ impl Engine {
     pub fn new(t: Timing, seed: u64) -> Self {
         let mut e = Engine {
             t,
+            texts: Texts::default(),
             mode: Mode::Active,
             suppressed: false,
             last_tick: None,
@@ -197,9 +276,9 @@ impl Engine {
                     if now >= u {
                         self.mode = Mode::Active;
                         self.reset_checkin();
-                        out.push(Action::Toast {
-                            title: "Navi está de vuelta".into(),
-                            body: "Terminó la pausa manual. ¡A enfocarse!".into(),
+                        out.push(Action::Notice {
+                            title: self.texts.resume_title.clone(),
+                            body: self.texts.resume_body.clone(),
                         });
                         out.push(Action::Log { event: "pausa_fin", detail: String::new() });
                     }
@@ -212,8 +291,8 @@ impl Engine {
                     out.push(Action::Sound);
                     out.push(Action::ShowPrompt {
                         kind: PromptKind::BreakOver,
-                        title: "¡Se acabó la pausa!".into(),
-                        body: "¿Volvemos al foco?".into(),
+                        title: self.texts.breakover_title.clone(),
+                        body: self.texts.breakover_body.clone(),
                     });
                     out.push(Action::Log { event: "descanso_fin", detail: String::new() });
                 }
@@ -224,8 +303,8 @@ impl Engine {
                     self.mode = Mode::Asking { kind: PromptKind::Idle, shown_at: now };
                     out.push(Action::ShowPrompt {
                         kind: PromptKind::Idle,
-                        title: "¡Volviste!".into(),
-                        body: "¿Qué pasó mientras no estabas?".into(),
+                        title: fill(&self.texts.back_title, &[("min", mins)]),
+                        body: fill(&self.texts.back_body, &[("min", mins)]),
                     });
                     out.push(Action::Log { event: "regreso", detail: format!("{mins}") });
                 }
@@ -236,8 +315,8 @@ impl Engine {
                     self.mode = Mode::Asking { kind: PromptKind::Idle, shown_at: now };
                     out.push(Action::ShowPrompt {
                         kind: PromptKind::Idle,
-                        title: "¡Ahí estás!".into(),
-                        body: "¿Qué pasó?".into(),
+                        title: self.texts.there_title.clone(),
+                        body: self.texts.there_body.clone(),
                     });
                     out.push(Action::Log { event: "alarma_atendida", detail: format!("{count}") });
                 } else if sig.suppressed {
@@ -285,15 +364,13 @@ impl Engine {
     }
 
     fn alarm_actions(&self, n: u32, idle_ms: u64) -> Vec<Action> {
-        let mins = idle_ms / 60_000;
-        let body = format!(
-            "Llevas {mins} min sin actividad. ¿Sigues ahí? ({n}/{})",
-            self.t.alarm_max_repeats
-        );
+        let vars = [("min", idle_ms / 60_000), ("n", n as u64), ("max", self.t.alarm_max_repeats as u64)];
+        let title = fill(&self.texts.alarm_title, &vars);
+        let body = fill(&self.texts.alarm_body, &vars);
         vec![
             Action::Sound,
-            Action::ShowPrompt { kind: PromptKind::Idle, title: "¡Hey, escucha!".into(), body: body.clone() },
-            Action::Toast { title: "¡Hey, escucha!".into(), body },
+            Action::ShowPrompt { kind: PromptKind::Idle, title: title.clone(), body: body.clone() },
+            Action::Toast { title, body },
             Action::Log { event: "alarma", detail: format!("{n}") },
         ]
     }
@@ -306,8 +383,8 @@ impl Engine {
             Action::Sound,
             Action::ShowPrompt {
                 kind: PromptKind::CheckIn,
-                title: "¡Hey! Check-in".into(),
-                body: format!("Llevas {mins} min en lo tuyo. ¿Sigues enfocado?"),
+                title: fill(&self.texts.checkin_title, &[("min", mins)]),
+                body: fill(&self.texts.checkin_body, &[("min", mins)]),
             },
             Action::Log { event: "checkin", detail: format!("{mins}") },
         ]
@@ -355,9 +432,9 @@ impl Engine {
         let mins = self.t.break_ms / 60_000;
         vec![
             Action::HidePrompt,
-            Action::Toast {
-                title: "Pausa corta".into(),
-                body: format!("Levántate, estira, toma agua. Te aviso en {mins} min."),
+            Action::Notice {
+                title: fill(&self.texts.break_title, &[("min", mins)]),
+                body: fill(&self.texts.break_body, &[("min", mins)]),
             },
             Action::Log { event: "descanso", detail: format!("{mins}") },
         ]
@@ -542,7 +619,7 @@ mod tests {
         assert!(e.is_paused());
         let acts = run(&mut e, 14 * 60_000 + 1_000, 15 * 60_000 + 1_000, |_| Signals::default());
         assert_eq!(e.mode, Mode::Active);
-        assert!(acts.iter().any(|a| matches!(a, Action::Toast { .. })));
+        assert!(acts.iter().any(|a| matches!(a, Action::Notice { .. })));
     }
 
     #[test]
@@ -561,6 +638,29 @@ mod tests {
         let acts = e.tick(2 * 3_600_000, Signals { idle_ms: 2 * 3_600_000, suppressed: false });
         assert_eq!(count_sounds(&acts), 0);
         assert_eq!(e.mode, Mode::Active);
+    }
+
+    #[test]
+    fn fill_replaces_placeholders() {
+        assert_eq!(fill("{min} min ({n}/{max})", &[("min", 5), ("n", 1), ("max", 3)]), "5 min (1/3)");
+        assert_eq!(Texts::default().label(Answer::MoreBreak, 7), "7 min más");
+    }
+
+    #[test]
+    fn custom_texts_are_used() {
+        let mut e = Engine::new(t(), 1);
+        e.texts.checkin_title = "Ey {min}".into();
+        e.tick(0, Signals::default());
+        let acts = e.checkin_now(0);
+        assert!(acts.iter().any(|a| matches!(a, Action::ShowPrompt { title, .. } if title == "Ey 0")));
+    }
+
+    #[test]
+    fn break_shows_notice_not_toast() {
+        let mut e = Engine::new(t(), 1);
+        let acts = e.start_break(0);
+        assert!(acts.iter().any(|a| matches!(a, Action::Notice { .. })));
+        assert!(!acts.iter().any(|a| matches!(a, Action::Toast { .. })));
     }
 
     #[test]

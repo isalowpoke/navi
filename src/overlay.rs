@@ -20,6 +20,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// wParam de WM_OVERLAY.
 pub const OV_ANSWER: usize = 1;
 pub const OV_DISMISS: usize = 2;
+/// Clic en ⋯: abrir la configuración.
+pub const OV_SETTINGS: usize = 3;
 
 const ANIM_TIMER: usize = 1;
 const FRAME_MS: u32 = 40;
@@ -32,6 +34,8 @@ const H: i32 = 176;
 const FAIRY_X: f32 = 62.0;
 const FAIRY_Y: f32 = 78.0;
 const BUBBLE: (f32, f32, f32, f32) = (132.0, 16.0, W as f32 - 14.0, H as f32 - 14.0);
+/// Borde inferior del globo en modo aviso (sin botones): más bajo.
+const NOTICE_BOTTOM: f32 = 124.0;
 
 type Rgb = (u8, u8, u8);
 const BUBBLE_BG: Rgb = (20, 23, 34);
@@ -149,6 +153,7 @@ struct Ov {
     selected: Option<usize>,
     hover: Option<usize>,
     close_hover: bool,
+    menu_hover: bool,
     tracking: bool,
     tint: Tint,
 
@@ -235,7 +240,7 @@ pub fn create(hinst: HINSTANCE, main: HWND, sc: f32) {
             base: vec![0; (w * h) as usize],
             dirty: true,
             title: String::new(), body: String::new(), hint: String::new(),
-            options: Vec::new(), selected: None, hover: None, close_hover: false, tracking: false,
+            options: Vec::new(), selected: None, hover: None, close_hover: false, menu_hover: false, tracking: false,
             tint: Tint::Active,
             pos: POINT { x: 0, y: 0 },
             shown_at: 0, guard_ms: 800, visible: false, hiding_at: None, phase: 0.0,
@@ -385,6 +390,11 @@ pub fn is_visible() -> bool {
     with(|o| o.visible).unwrap_or(false)
 }
 
+/// ¿El globo visible tiene botones? (false = aviso)
+pub fn has_options() -> bool {
+    with(|o| o.visible && !o.options.is_empty()).unwrap_or(false)
+}
+
 /// ¿Ya pasó la guardia anti-impulso?
 pub fn armed() -> bool {
     with(|o| o.visible && now_ms().saturating_sub(o.shown_at) >= o.guard_ms).unwrap_or(false)
@@ -439,6 +449,17 @@ fn close_rect(sc: f32) -> (f32, f32, f32, f32) {
     (s(BUBBLE.2 - 34.0, sc), s(BUBBLE.1 + 8.0, sc), s(BUBBLE.2 - 10.0, sc), s(BUBBLE.1 + 32.0, sc))
 }
 
+/// Botón ⋯ (configuración), a la izquierda de ✕.
+fn menu_rect(sc: f32) -> (f32, f32, f32, f32) {
+    (s(BUBBLE.2 - 62.0, sc), s(BUBBLE.1 + 8.0, sc), s(BUBBLE.2 - 38.0, sc), s(BUBBLE.1 + 32.0, sc))
+}
+
+/// Globo completo (en píxeles); más bajo si es un aviso sin botones.
+fn bubble_rect(n_options: usize, sc: f32) -> (f32, f32, f32, f32) {
+    let bottom = if n_options == 0 { NOTICE_BOTTOM } else { BUBBLE.3 };
+    (s(BUBBLE.0, sc), s(BUBBLE.1, sc), s(BUBBLE.2, sc), s(bottom, sc))
+}
+
 fn inside(r: (f32, f32, f32, f32), x: i32, y: i32) -> bool {
     let (x, y) = (x as f32, y as f32);
     x >= r.0 && x < r.2 && y >= r.1 && y < r.3
@@ -482,7 +503,7 @@ unsafe fn render_base(o: &mut Ov) {
     let tint = mix(o.tint.rgb(), (150, 160, 185), 0.35);
     {
         let mut cv = Canvas { w: o.w, h: o.h, px: &mut base };
-        let (bx0, by0, bx1, by1) = (s(BUBBLE.0, sc), s(BUBBLE.1, sc), s(BUBBLE.2, sc), s(BUBBLE.3, sc));
+        let (bx0, by0, bx1, by1) = bubble_rect(o.options.len(), sc);
         // Sombra suave + borde con el color del estado + fondo.
         cv.round_rect(bx0 - 2.0, by0, bx1 + 2.0, by1 + s(5.0, sc), s(22.0, sc), (0, 0, 0), 0.25);
         let (bw, ba) = if o.engaged { (2.0, 0.7) } else { (1.2, 0.35) };
@@ -496,6 +517,16 @@ unsafe fn render_base(o: &mut Ov) {
         if o.close_hover {
             cv.round_rect(cr.0, cr.1, cr.2, cr.3, s(8.0, sc), WHITE, 0.12);
         }
+        // ⋯ dibujado como tres puntitos (más nítido que un glifo).
+        let mr = menu_rect(sc);
+        if o.menu_hover {
+            cv.round_rect(mr.0, mr.1, mr.2, mr.3, s(8.0, sc), WHITE, 0.12);
+        }
+        let (mx, my) = ((mr.0 + mr.2) / 2.0, (mr.1 + mr.3) / 2.0 + s(1.0, sc));
+        let dot = if o.menu_hover { WHITE } else { MUTED };
+        for k in [-1.0f32, 0.0, 1.0] {
+            cv.ellipse(mx + k * s(5.5, sc), my, s(1.9, sc), s(1.9, sc), dot, 0.95);
+        }
         for (i, r) in button_rects(o.options.len(), sc).iter().enumerate() {
             if o.selected == Some(i) {
                 // Selección suave: contorno fino del color del estado + relleno translúcido.
@@ -508,7 +539,7 @@ unsafe fn render_base(o: &mut Ov) {
             }
         }
     }
-    let (tx, tr) = (BUBBLE.0 + 22.0, BUBBLE.2 - 40.0);
+    let (tx, tr) = (BUBBLE.0 + 22.0, BUBBLE.2 - 68.0);
     text(o, &mut base, &o.title, (s(tx, sc), s(26.0, sc), s(tr, sc), s(52.0, sc)), o.f_title, WHITE, DT_SINGLELINE | DT_END_ELLIPSIS);
     text(o, &mut base, &o.body, (s(tx, sc), s(54.0, sc), s(BUBBLE.2 - 20.0, sc), s(92.0, sc)), o.f_body, MUTED, DT_WORDBREAK | DT_END_ELLIPSIS);
     text(o, &mut base, "✕", close_rect(sc), o.f_btn, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -521,7 +552,10 @@ unsafe fn render_base(o: &mut Ov) {
     } else {
         (o.hint.as_str(), MUTED)
     };
-    text(o, &mut base, hint, (s(tx, sc), s(134.0, sc), s(BUBBLE.2 - 20.0, sc), s(154.0, sc)), o.f_hint, hint_c, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let notice = o.options.is_empty();
+    let (hint, hint_c) = if notice { (o.hint.as_str(), MUTED) } else { (hint, hint_c) };
+    let hy = if notice { NOTICE_BOTTOM - 28.0 } else { 134.0 };
+    text(o, &mut base, hint, (s(tx, sc), s(hy, sc), s(BUBBLE.2 - 20.0, sc), s(hy + 20.0, sc)), o.f_hint, hint_c, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     o.base = base;
     o.dirty = false;
 }
@@ -656,6 +690,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| {
                 let hv = button_rects(o.options.len(), o.sc).iter().position(|r| inside(*r, x, y));
                 let ch = inside(close_rect(o.sc), x, y);
+                let mh = inside(menu_rect(o.sc), x, y);
                 if !o.tracking {
                     let mut t = TRACKMOUSEEVENT {
                         cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -666,9 +701,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TrackMouseEvent(&mut t);
                     o.tracking = true;
                 }
-                if hv != o.hover || ch != o.close_hover {
+                if hv != o.hover || ch != o.close_hover || mh != o.menu_hover {
                     o.hover = hv;
                     o.close_hover = ch;
+                    o.menu_hover = mh;
                     o.dirty = true;
                 }
             });
@@ -678,6 +714,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| {
                 o.hover = None;
                 o.close_hover = false;
+                o.menu_hover = false;
                 o.tracking = false;
                 o.dirty = true;
             });
@@ -691,6 +728,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     None
                 } else if inside(close_rect(o.sc), x, y) {
                     Some((OV_DISMISS, 0usize, o.main))
+                } else if inside(menu_rect(o.sc), x, y) {
+                    Some((OV_SETTINGS, 0usize, o.main))
+                } else if o.options.is_empty() {
+                    // Aviso sin botones: un clic en cualquier parte del globo lo cierra.
+                    inside(bubble_rect(0, o.sc), x, y).then_some((OV_DISMISS, 0usize, o.main))
                 } else {
                     button_rects(o.options.len(), o.sc)
                         .iter()
@@ -699,9 +741,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             })
             .flatten();
-            // El clic en ✕ siempre funciona; las respuestas respetan la guardia anti-impulso.
+            // ✕ y ⋯ siempre funcionan; las respuestas respetan la guardia anti-impulso.
             if let Some((code, idx, main)) = hit {
-                if code == OV_DISMISS || armed_now {
+                if code != OV_ANSWER || armed_now {
                     PostMessageW(main, WM_OVERLAY, code, idx as LPARAM);
                 }
             }

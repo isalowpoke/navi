@@ -11,6 +11,7 @@ Escrita en Rust sobre Win32 puro (solo depende de `windows-sys`): ~200 KB de eje
 - **Silencio automático**: no molesta mientras ves video, juegas en pantalla completa, presentas o estás en "no molestar". La música no la silencia.
 - **Pausa manual** desde la bandeja o con `Ctrl+Alt+N`.
 - **Respuesta con teclado**: `Ctrl+Shift` + flecha entra al globo del hada; luego `← →` y `Enter`.
+- **Avisos en el globo**: al empezar una pausa, el hada lo dice en su globo y se cierra sola (o con un clic / `Ctrl+Shift` + flecha).
 - Registro de eventos en `%APPDATA%\navi\events.csv` y resumen del día en el menú.
 
 ## Configuración
@@ -20,6 +21,7 @@ Escrita en Rust sobre Win32 puro (solo depende de `windows-sys`): ~200 KB de eje
 ## Compilar
 
 Requiere Rust (toolchain MSVC) y las Build Tools de Visual Studio con C++.
+`.cargo/config.toml` incrusta el manifiesto de Common Controls v6 (sin `build.rs`, porque Smart App Control bloquea los build scripts).
 
 ```
 cargo test
@@ -36,6 +38,7 @@ El ejecutable queda en `target\release\navi.exe`.
 | `src/signals.rs` | Inactividad, gamepad, estado de Windows |
 | `src/audio.rs` | Qué app suena y si eso cuenta como "viendo algo" |
 | `src/overlay.rs` | El hada flotante (render propio con alfa por píxel) |
+| `src/settings.rs` | Ventana de configuración |
 | `src/tray.rs` | Ícono de bandeja y notificaciones |
 | `src/config.rs` | Configuración |
 | `src/main.rs` | Bucle de mensajes, hotkeys y menú |

@@ -30,7 +30,7 @@ pub enum Kind {
     Quiet,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rules {
     pub music_apps: Vec<String>,
     pub browser_apps: Vec<String>,

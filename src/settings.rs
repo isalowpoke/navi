@@ -1,0 +1,875 @@
+//! Ventana de configuración (se abre con ⋯ en el globo o desde el ícono de la bandeja).
+//! Win32 puro con controles nativos pintados en el mismo azul oscuro del globo:
+//! barra lateral con 4 páginas (General · Mensajes · Botones · Sonido).
+//! Al guardar escribe config.toml y avisa a la ventana principal con `WM_SETTINGS`.
+//! Nunca toca el estado de la app directamente: trabaja sobre una copia de la config.
+
+use crate::config::{self, Config, Position};
+use crate::engine::Texts;
+use crate::sound;
+use crate::win::{make_icon, wide, Tint};
+use core::ptr::null_mut;
+use std::cell::RefCell;
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETSEL, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Mensaje a la ventana principal. wParam = `SET_*`.
+pub const WM_SETTINGS: u32 = WM_APP + 3;
+/// Se guardó config.toml: recargar.
+pub const SET_SAVED: usize = 1;
+/// Vista previa del globo. lParam = `Box<Config>` (la ventana principal lo libera).
+pub const SET_PREVIEW: usize = 2;
+
+const SS_CENTERIMAGE: u32 = 0x200;
+
+// ───────────── IDs ─────────────
+
+const ID_SAVE: i32 = 1; // IDOK: Enter guarda
+const ID_CANCEL: i32 = 2; // IDCANCEL: Esc cierra
+const ID_RESET: i32 = 500;
+const ID_STATUS: i32 = 501;
+const ID_TAB0: i32 = 400;
+
+const ID_POS: i32 = 100;
+const ID_IDLE: i32 = 101;
+const ID_REPEAT: i32 = 102;
+const ID_REPEATS: i32 = 103;
+const ID_CHECKINS: i32 = 104;
+const ID_CK_EVERY: i32 = 105;
+const ID_CK_JITTER: i32 = 106;
+const ID_BREAK: i32 = 107;
+const ID_TIMEOUT: i32 = 108;
+const ID_NOTICE: i32 = 109;
+const ID_PREVIEW: i32 = 110;
+
+/// Cajas de texto de mensajes y botones: ID_TEXT0 + índice en `Texts::KEYS`.
+const ID_TEXT0: i32 = 200;
+
+const ID_SOUND: i32 = 300;
+const ID_PRESET: i32 = 301;
+const ID_PLAY: i32 = 302;
+const ID_VOLUME: i32 = 303;
+const ID_FILE: i32 = 304;
+const ID_BROWSE: i32 = 305;
+const ID_CLEAR: i32 = 306;
+const ID_TOAST: i32 = 307;
+
+const PAGES: [&str; 4] = ["General", "Mensajes", "Botones", "Sonido"];
+const VOLUMES: [u8; 4] = [100, 75, 50, 25];
+
+/// Filas de la página Mensajes: (situación, prefijo de clave).
+const MESSAGES: [(&str, &str); 7] = [
+    ("Alarma de inactividad", "msg_alarm"),
+    ("Check-in", "msg_checkin"),
+    ("Volviste (después de irte un rato)", "msg_back"),
+    ("¡Ahí estás! (te moviste durante la alarma)", "msg_there"),
+    ("Se acabó la pausa", "msg_breakover"),
+    ("Empieza la pausa (aviso)", "msg_break"),
+    ("Termina la pausa manual (aviso)", "msg_resume"),
+];
+
+const BUTTONS: [(&str, &str); 6] = [
+    ("Enfocado (check-in)", "btn_focused"),
+    ("Me distraje", "btn_distracted"),
+    ("Cansado → empieza la pausa", "btn_tired"),
+    ("Pensando (alarma)", "btn_thinking"),
+    ("Volver al foco (fin de pausa)", "btn_back"),
+    ("Alargar la pausa", "btn_more"),
+];
+
+// ───────────── Colores ─────────────
+
+const fn cref(r: u8, g: u8, b: u8) -> u32 {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+const C_BG: u32 = cref(20, 23, 34);
+const C_SIDE: u32 = cref(14, 16, 25);
+const C_FIELD: u32 = cref(34, 39, 56);
+const C_FIELD_HI: u32 = cref(44, 51, 72);
+const C_TEXT: u32 = cref(232, 236, 246);
+const C_MUTED: u32 = cref(150, 158, 178);
+const C_ACCENT: u32 = cref(124, 186, 230);
+const C_ACCENT_TEXT: u32 = cref(12, 20, 32);
+const C_ERR: u32 = cref(240, 128, 128);
+const C_OK: u32 = cref(130, 210, 150);
+
+// ───────────── Estado ─────────────
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Label,
+    Muted,
+    Edit,
+    ReadOnly,
+    Combo,
+    Toggle,
+    Button,
+    Primary,
+    Tab,
+}
+
+struct Ctl {
+    id: i32,
+    /// Página a la que pertenece; -1 = siempre visible.
+    page: i8,
+    kind: Kind,
+    hwnd: HWND,
+}
+
+struct St {
+    hwnd: HWND,
+    main: HWND,
+    sc: f32,
+    page: usize,
+    ctls: Vec<Ctl>,
+    /// Config de partida: los campos que la ventana no edita se conservan tal cual.
+    base: Config,
+    status_err: bool,
+    font: HFONT,
+    font_bold: HFONT,
+    font_title: HFONT,
+    font_small: HFONT,
+    br_bg: HBRUSH,
+    br_field: HBRUSH,
+}
+
+thread_local! {
+    static ST: RefCell<Option<St>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut St) -> R) -> Option<R> {
+    ST.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// La ventana abierta (o null), para `IsDialogMessageW` en el bucle principal.
+pub fn hwnd() -> HWND {
+    with(|s| s.hwnd).unwrap_or(null_mut())
+}
+
+fn font(h: f32, weight: i32) -> HFONT {
+    let face = wide("Segoe UI");
+    unsafe {
+        CreateFontW(-(h as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_SWISS) as u32, face.as_ptr())
+    }
+}
+
+// Medidas lógicas (96 DPI) del área cliente.
+const WIN_W: f32 = 700.0;
+const WIN_H: f32 = 560.0;
+const SIDE_W: f32 = 168.0;
+const X0: f32 = 192.0;
+const X1: f32 = WIN_W - 24.0;
+const ROW: f32 = 32.0;
+const FOOT_Y: f32 = WIN_H - 56.0;
+
+/// Abre la ventana (o la trae al frente si ya estaba abierta).
+pub fn open(hinst: HINSTANCE, main: HWND, cfg: Config, sc: f32) {
+    let existing = hwnd();
+    if !existing.is_null() {
+        unsafe {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        }
+        return;
+    }
+    unsafe {
+        let class = wide("NaviSettings");
+        let icon = make_icon(Tint::Active, 32);
+        let br_bg = CreateSolidBrush(C_BG);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            hIcon: icon,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..core::mem::zeroed()
+        };
+        RegisterClassW(&wc); // falla sin problema si ya estaba registrada
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut rc = RECT { left: 0, top: 0, right: (WIN_W * sc) as i32, bottom: (WIN_H * sc) as i32 };
+        AdjustWindowRectEx(&mut rc, style, 0, WS_EX_CONTROLPARENT);
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let mut wa: RECT = core::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as _, 0);
+        let x = wa.left + ((wa.right - wa.left) - w).max(0) / 2;
+        let y = wa.top + ((wa.bottom - wa.top) - h).max(0) / 2;
+
+        let hwnd = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            class.as_ptr(),
+            wide("Navi · Configuración").as_ptr(),
+            style,
+            x, y, w, h,
+            null_mut(), null_mut(), hinst, core::ptr::null(),
+        );
+        if hwnd.is_null() {
+            crate::stats::log("config_ventana_error", &windows_sys::Win32::Foundation::GetLastError().to_string());
+            return;
+        }
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const i32 as _, 4);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, make_icon(Tint::Active, 16) as LPARAM);
+
+        let st = St {
+            hwnd,
+            main,
+            sc,
+            page: 0,
+            ctls: Vec::new(),
+            base: cfg.clone(),
+            status_err: false,
+            font: font(15.0 * sc, FW_NORMAL as i32),
+            font_bold: font(15.0 * sc, FW_SEMIBOLD as i32),
+            font_title: font(21.0 * sc, FW_SEMIBOLD as i32),
+            font_small: font(13.0 * sc, FW_NORMAL as i32),
+            br_bg,
+            br_field: CreateSolidBrush(C_FIELD),
+        };
+        ST.with(|s| *s.borrow_mut() = Some(st));
+        build();
+        load(&cfg, None);
+        show_page(0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        if let Some(first) = with(|s| GetDlgItem(s.hwnd, ID_POS)) {
+            SetFocus(first);
+        }
+    }
+}
+
+// ───────────── Construcción ─────────────
+
+#[allow(clippy::too_many_arguments)]
+fn add(class: &str, text: &str, id: i32, page: i8, kind: Kind, x: f32, y: f32, w: f32, h: f32) {
+    // Se copian los datos y se suelta el estado antes de crear el control
+    // (CreateWindowEx/SendMessage pueden mandar mensajes de vuelta a esta ventana).
+    let Some((parent, sc, cur, f)) = with(|s| {
+        let f = match kind {
+            Kind::Muted => s.font_small,
+            Kind::Tab | Kind::Primary => s.font_bold,
+            _ => s.font,
+        };
+        (s.hwnd, s.sc, s.page, f)
+    }) else {
+        return;
+    };
+    let visible = if page < 0 || page as usize == cur { WS_VISIBLE } else { 0 };
+    let style = WS_CHILD
+        | visible
+        | match kind {
+            Kind::Label | Kind::Muted => SS_CENTERIMAGE,
+            Kind::Edit => WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            Kind::ReadOnly => ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
+            Kind::Combo => WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            Kind::Tab => BS_OWNERDRAW as u32,
+            Kind::Toggle | Kind::Button | Kind::Primary => WS_TABSTOP | BS_OWNERDRAW as u32,
+        };
+    let (x, y, w, h) = (x * sc, y * sc, w * sc, h * sc);
+    let hwnd = unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(text).as_ptr(),
+            style,
+            x as i32, y as i32, w as i32, h as i32,
+            parent,
+            id as isize as HMENU,
+            null_mut(),
+            core::ptr::null(),
+        );
+        SendMessageW(hwnd, WM_SETFONT, f as WPARAM, 0);
+        match kind {
+            Kind::Edit => {
+                SendMessageW(hwnd, EM_LIMITTEXT, 200, 0);
+            }
+            Kind::Combo => {
+                SetWindowTheme(hwnd, wide("DarkMode_CFD").as_ptr(), core::ptr::null());
+            }
+            _ => {}
+        }
+        hwnd
+    };
+    with(|s| s.ctls.push(Ctl { id, page, kind, hwnd }));
+}
+
+fn label(text: &str, page: i8, y: f32) {
+    add("STATIC", text, -1, page, Kind::Label, X0, y, 250.0, ROW);
+}
+
+/// Caja de texto: el control va sin borde y el recuadro redondeado se pinta detrás (WM_PAINT).
+fn edit(id: i32, page: i8, x: f32, y: f32, w: f32) {
+    add("EDIT", "", id, page, Kind::Edit, x + 8.0, y + 6.0, w - 16.0, 20.0);
+}
+
+fn combo(id: i32, page: i8, x: f32, y: f32, w: f32, items: &[&str]) {
+    add("COMBOBOX", "", id, page, Kind::Combo, x, y + 2.0, w, 300.0);
+    let h = with(|s| unsafe { GetDlgItem(s.hwnd, id) }).unwrap_or(null_mut());
+    for it in items {
+        let w = wide(it);
+        unsafe { SendMessageW(h, CB_ADDSTRING, 0, w.as_ptr() as LPARAM) };
+    }
+}
+
+fn build() {
+    for (i, p) in PAGES.iter().enumerate() {
+        add("BUTTON", p, ID_TAB0 + i as i32, -1, Kind::Tab, 12.0, 72.0 + i as f32 * 44.0, SIDE_W - 24.0, 38.0);
+    }
+
+    // ── General ──
+    let g = 0i8;
+    let cx = X0 + 260.0;
+    let mut y = 24.0;
+    let positions: Vec<&str> = Position::ALL.iter().map(|p| p.label()).collect();
+    label("Lugar en la pantalla", g, y);
+    combo(ID_POS, g, cx, y, 220.0, &positions);
+    y += 44.0;
+    label("Minutos sin actividad para la alarma", g, y);
+    edit(ID_IDLE, g, cx, y, 90.0);
+    y += 44.0;
+    label("Repetir la alarma cada (segundos)", g, y);
+    edit(ID_REPEAT, g, cx, y, 90.0);
+    y += 44.0;
+    label("Veces que suena la alarma", g, y);
+    edit(ID_REPEATS, g, cx, y, 90.0);
+    y += 44.0;
+    add("BUTTON", "Preguntar de vez en cuando si sigues enfocado (check-in)", ID_CHECKINS, g, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += 44.0;
+    label("Check-in cada (minutos)", g, y);
+    edit(ID_CK_EVERY, g, cx, y, 90.0);
+    add("STATIC", "±", -1, g, Kind::Label, cx + 100.0, y, 20.0, ROW);
+    edit(ID_CK_JITTER, g, cx + 122.0, y, 70.0);
+    y += 44.0;
+    label("Duración de la pausa (minutos)", g, y);
+    edit(ID_BREAK, g, cx, y, 90.0);
+    y += 44.0;
+    label("El globo espera respuesta (segundos)", g, y);
+    edit(ID_TIMEOUT, g, cx, y, 90.0);
+    y += 44.0;
+    label("Los avisos se cierran solos tras (seg)", g, y);
+    edit(ID_NOTICE, g, cx, y, 90.0);
+    y += 52.0;
+    add("BUTTON", "Vista previa del globo", ID_PREVIEW, g, Kind::Button, X0, y, 210.0, 34.0);
+
+    // ── Mensajes ──
+    let m = 1i8;
+    add("STATIC", "Título y mensaje.   {min} minutos · {n} alarma actual · {max} total de alarmas",
+        -1, m, Kind::Muted, X0, 14.0, X1 - X0, 24.0);
+    let tw = 170.0;
+    for (i, (name, prefix)) in MESSAGES.iter().enumerate() {
+        let y = 44.0 + i as f32 * 64.0;
+        add("STATIC", name, -1, m, Kind::Label, X0, y, X1 - X0, 22.0);
+        edit(text_id(&format!("{prefix}_title")), m, X0, y + 24.0, tw);
+        edit(text_id(&format!("{prefix}_body")), m, X0 + tw + 10.0, y + 24.0, X1 - X0 - tw - 10.0);
+    }
+
+    // ── Botones ──
+    let b = 2i8;
+    add("STATIC", "Lo que dice cada botón.   {min} = duración de la pausa",
+        -1, b, Kind::Muted, X0, 14.0, X1 - X0, 24.0);
+    for (i, (name, key)) in BUTTONS.iter().enumerate() {
+        let y = 52.0 + i as f32 * 48.0;
+        label(name, b, y);
+        edit(text_id(key), b, cx, y, X1 - cx);
+    }
+
+    // ── Sonido ──
+    let s = 3i8;
+    let mut y = 24.0;
+    add("BUTTON", "Sonar cuando aparece Navi", ID_SOUND, s, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += 48.0;
+    label("Sonido de apertura", s, y);
+    combo(ID_PRESET, s, cx - 60.0, y, 200.0, &sound::PRESETS);
+    add("BUTTON", "▶  Probar", ID_PLAY, s, Kind::Button, cx + 150.0, y, X1 - cx - 150.0, 34.0);
+    y += 48.0;
+    label("Volumen", s, y);
+    let vols: Vec<String> = VOLUMES.iter().map(|v| format!("{v} %")).collect();
+    let vols: Vec<&str> = vols.iter().map(String::as_str).collect();
+    combo(ID_VOLUME, s, cx - 60.0, y, 120.0, &vols);
+    y += 56.0;
+    add("STATIC", "Archivo propio (.wav)", -1, s, Kind::Label, X0, y, X1 - X0, 22.0);
+    y += 26.0;
+    add("EDIT", "", ID_FILE, s, Kind::ReadOnly, X0 + 8.0, y + 6.0, X1 - X0 - 216.0, 20.0);
+    add("BUTTON", "Elegir…", ID_BROWSE, s, Kind::Button, X1 - 196.0, y - 1.0, 96.0, 34.0);
+    add("BUTTON", "Quitar", ID_CLEAR, s, Kind::Button, X1 - 92.0, y - 1.0, 92.0, 34.0);
+    y += 38.0;
+    add("STATIC", "Si eliges un archivo, suena en lugar del integrado. El volumen aplica a los dos.",
+        -1, s, Kind::Muted, X0, y, X1 - X0, 22.0);
+    y += 48.0;
+    add("BUTTON", "También mostrar notificación de Windows en la alarma", ID_TOAST, s, Kind::Toggle, X0, y, X1 - X0, ROW);
+
+    // ── Pie ──
+    add("STATIC", "", ID_STATUS, -1, Kind::Label, X0, FOOT_Y, X1 - X0 - 350.0, 36.0);
+    add("BUTTON", "Restablecer", ID_RESET, -1, Kind::Button, X1 - 336.0, FOOT_Y, 116.0, 36.0);
+    add("BUTTON", "Cancelar", ID_CANCEL, -1, Kind::Button, X1 - 212.0, FOOT_Y, 100.0, 36.0);
+    add("BUTTON", "Guardar", ID_SAVE, -1, Kind::Primary, X1 - 104.0, FOOT_Y, 104.0, 36.0);
+}
+
+fn text_id(key: &str) -> i32 {
+    ID_TEXT0 + Texts::KEYS.iter().position(|k| *k == key).unwrap_or(0) as i32
+}
+
+fn page_of_key(key: &str) -> i8 {
+    if key.starts_with("msg_") {
+        1
+    } else {
+        2
+    }
+}
+
+// ───────────── Valores ↔ controles ─────────────
+
+fn item(id: i32) -> HWND {
+    with(|s| unsafe { GetDlgItem(s.hwnd, id) }).unwrap_or(null_mut())
+}
+
+fn set_text(id: i32, t: &str) {
+    let w = wide(t);
+    unsafe { SetWindowTextW(item(id), w.as_ptr()) };
+}
+
+fn get_text(id: i32) -> String {
+    let h = item(id);
+    unsafe {
+        let n = GetWindowTextLengthW(h);
+        let mut buf = vec![0u16; n as usize + 1];
+        let got = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..got.max(0) as usize])
+    }
+}
+
+fn set_toggle(id: i32, on: bool) {
+    let h = item(id);
+    unsafe {
+        SetWindowLongPtrW(h, GWLP_USERDATA, on as isize);
+        InvalidateRect(h, core::ptr::null(), 0);
+    }
+}
+
+fn get_toggle(id: i32) -> bool {
+    unsafe { GetWindowLongPtrW(item(id), GWLP_USERDATA) != 0 }
+}
+
+fn set_combo(id: i32, idx: usize) {
+    unsafe { SendMessageW(item(id), CB_SETCURSEL, idx, 0) };
+}
+
+fn get_combo(id: i32) -> usize {
+    unsafe { SendMessageW(item(id), CB_GETCURSEL, 0, 0).max(0) as usize }
+}
+
+fn num(v: f64) -> String {
+    format!("{v}")
+}
+
+/// Carga los valores en los controles (todas las páginas o solo una).
+fn load(c: &Config, page: Option<usize>) {
+    let on = |p: usize| page.is_none_or(|x| x == p);
+    if on(0) {
+        let pos = Position::ALL.iter().position(|p| *p == c.overlay_position).unwrap_or(0);
+        set_combo(ID_POS, pos);
+        set_text(ID_IDLE, &num(c.idle_threshold_min));
+        set_text(ID_REPEAT, &num(c.alarm_repeat_sec));
+        set_text(ID_REPEATS, &c.alarm_max_repeats.to_string());
+        set_toggle(ID_CHECKINS, c.checkins);
+        set_text(ID_CK_EVERY, &num(c.checkin_every_min));
+        set_text(ID_CK_JITTER, &num(c.checkin_jitter_min));
+        set_text(ID_BREAK, &num(c.break_min));
+        set_text(ID_TIMEOUT, &num(c.prompt_timeout_sec));
+        set_text(ID_NOTICE, &num(c.notice_sec));
+    }
+    for key in Texts::KEYS {
+        if on(page_of_key(key) as usize) {
+            set_text(text_id(key), c.texts.get(key).map(String::as_str).unwrap_or(""));
+        }
+    }
+    if on(3) {
+        set_toggle(ID_SOUND, c.sound);
+        set_combo(ID_PRESET, (c.sound_preset as usize).min(sound::PRESETS.len() - 1));
+        // El volumen más cercano de la lista.
+        let vi = VOLUMES
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, v)| (**v as i32 - c.sound_volume as i32).abs())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        set_combo(ID_VOLUME, vi);
+        set_text(ID_FILE, &c.sound_file);
+        set_toggle(ID_TOAST, c.toast);
+    }
+}
+
+/// Error de validación: (control, mensaje).
+type Invalid = (i32, String);
+
+fn read_num(id: i32, what: &str, min: f64, max: f64) -> Result<f64, Invalid> {
+    let t = get_text(id).trim().replace(',', ".");
+    match t.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= min && v <= max => Ok(v),
+        _ => Err((id, format!("{what}: escribe un número entre {min} y {max}."))),
+    }
+}
+
+/// Construye la config a partir de los controles, validando los números.
+fn read() -> Result<Config, Invalid> {
+    let mut c = with(|s| s.base.clone()).unwrap_or_default();
+    c.overlay_position = Position::ALL[get_combo(ID_POS).min(Position::ALL.len() - 1)];
+    c.idle_threshold_min = read_num(ID_IDLE, "Minutos sin actividad", 0.1, 600.0)?;
+    c.alarm_repeat_sec = read_num(ID_REPEAT, "Repetir la alarma", 5.0, 3600.0)?;
+    c.alarm_max_repeats = read_num(ID_REPEATS, "Veces que suena", 1.0, 20.0)?.round() as u32;
+    c.checkins = get_toggle(ID_CHECKINS);
+    c.checkin_every_min = read_num(ID_CK_EVERY, "Check-in cada", 1.0, 600.0)?;
+    c.checkin_jitter_min = read_num(ID_CK_JITTER, "Variación del check-in", 0.0, 120.0)?;
+    c.break_min = read_num(ID_BREAK, "Duración de la pausa", 1.0, 240.0)?;
+    c.prompt_timeout_sec = read_num(ID_TIMEOUT, "Espera del globo", 5.0, 3600.0)?;
+    c.notice_sec = read_num(ID_NOTICE, "Duración de los avisos", 2.0, 600.0)?;
+    for key in Texts::KEYS {
+        let id = text_id(key);
+        let v = get_text(id).trim().to_string();
+        if key.starts_with("btn_") && v.is_empty() {
+            return Err((id, "El texto de un botón no puede quedar vacío.".into()));
+        }
+        if let Some(t) = c.texts.get_mut(key) {
+            *t = v;
+        }
+    }
+    c.sound = get_toggle(ID_SOUND);
+    c.sound_preset = get_combo(ID_PRESET).min(sound::PRESETS.len() - 1) as u8;
+    c.sound_volume = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
+    c.sound_file = get_text(ID_FILE).trim().to_string();
+    c.toast = get_toggle(ID_TOAST);
+    Ok(c)
+}
+
+fn status(msg: &str, err: bool) {
+    with(|s| s.status_err = err);
+    set_text(ID_STATUS, msg);
+    unsafe { InvalidateRect(item(ID_STATUS), core::ptr::null(), 1) };
+}
+
+/// Valida; si algo está mal, muestra la página del campo, lo enfoca y lo explica.
+fn read_or_complain() -> Option<Config> {
+    match read() {
+        Ok(c) => Some(c),
+        Err((id, msg)) => {
+            let page = with(|s| s.ctls.iter().find(|c| c.id == id).map(|c| c.page)).flatten();
+            if let Some(p) = page.filter(|p| *p >= 0) {
+                show_page(p as usize);
+            }
+            let h = item(id);
+            unsafe {
+                SetFocus(h);
+                SendMessageW(h, EM_SETSEL, 0, -1);
+            }
+            status(&msg, true);
+            None
+        }
+    }
+}
+
+fn show_page(p: usize) {
+    let Some(list) = with(|s| {
+        s.page = p;
+        s.ctls.iter().map(|c| (c.hwnd, c.page, c.kind)).collect::<Vec<_>>()
+    }) else {
+        return;
+    };
+    unsafe {
+        for (h, page, kind) in list {
+            if page >= 0 {
+                ShowWindow(h, if page as usize == p { SW_SHOW } else { SW_HIDE });
+            } else if kind == Kind::Tab {
+                InvalidateRect(h, core::ptr::null(), 0);
+            }
+        }
+        InvalidateRect(hwnd(), core::ptr::null(), 1);
+    }
+}
+
+fn close() {
+    let h = hwnd();
+    if !h.is_null() {
+        unsafe { DestroyWindow(h) };
+    }
+}
+
+fn browse() {
+    let owner = hwnd();
+    let mut buf = [0u16; 520];
+    let current = wide(&get_text(ID_FILE));
+    let n = current.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&current[..n]);
+    buf[buf.len() - 1] = 0;
+    let filter: Vec<u16> = "Sonido WAV (*.wav)\0*.wav\0\0".encode_utf16().collect();
+    let title = wide("Elige un sonido para Navi");
+    let mut ofn: OPENFILENAMEW = unsafe { core::mem::zeroed() };
+    ofn.lStructSize = core::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    // Diálogo modal: bombea mensajes, así que no se tiene prestado el estado aquí.
+    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let path = String::from_utf16_lossy(&buf[..end]);
+        set_text(ID_FILE, &path);
+        status("Archivo elegido. Pruébalo con ▶.", false);
+    }
+}
+
+fn on_command(id: i32, code: u32) {
+    if (ID_TAB0..ID_TAB0 + PAGES.len() as i32).contains(&id) {
+        show_page((id - ID_TAB0) as usize);
+        return;
+    }
+    if code != BN_CLICKED {
+        return;
+    }
+    match id {
+        ID_CHECKINS | ID_SOUND | ID_TOAST => set_toggle(id, !get_toggle(id)),
+        ID_PLAY => {
+            let preset = get_combo(ID_PRESET) as u8;
+            let vol = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
+            sound::play(preset, vol, get_text(ID_FILE).trim());
+        }
+        ID_BROWSE => browse(),
+        ID_CLEAR => {
+            set_text(ID_FILE, "");
+            status("Se usará el sonido integrado.", false);
+        }
+        ID_PREVIEW => {
+            if let Some(c) = read_or_complain() {
+                let main = with(|s| s.main).unwrap_or(null_mut());
+                let p = Box::into_raw(Box::new(c));
+                if unsafe { PostMessageW(main, WM_SETTINGS, SET_PREVIEW, p as LPARAM) } == 0 {
+                    drop(unsafe { Box::from_raw(p) });
+                }
+                status("", false);
+            }
+        }
+        ID_RESET => {
+            let page = with(|s| s.page).unwrap_or(0);
+            load(&Config::default(), Some(page));
+            status("Valores por defecto de esta página (falta Guardar).", false);
+        }
+        ID_CANCEL => close(),
+        ID_SAVE => {
+            let Some(c) = read_or_complain() else { return };
+            match config::save(&c) {
+                Ok(()) => {
+                    let main = with(|s| s.main).unwrap_or(null_mut());
+                    unsafe { PostMessageW(main, WM_SETTINGS, SET_SAVED, 0) };
+                    close();
+                }
+                Err(e) => status(&format!("No se pudo guardar: {e}"), true),
+            }
+        }
+        _ => {}
+    }
+}
+
+// ───────────── Pintado ─────────────
+
+unsafe fn rrect(dc: HDC, r: RECT, radius: i32, fill: u32, border: Option<u32>) {
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border.unwrap_or(fill));
+    let ob = SelectObject(dc, br as HGDIOBJ);
+    let op = SelectObject(dc, pen as HGDIOBJ);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br as HGDIOBJ);
+    DeleteObject(pen as HGDIOBJ);
+}
+
+unsafe fn draw_text(dc: HDC, t: &str, mut r: RECT, font: HFONT, color: u32, fmt: DRAW_TEXT_FORMAT) {
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, color);
+    let of = SelectObject(dc, font as HGDIOBJ);
+    let w = wide(t);
+    DrawTextW(dc, w.as_ptr(), -1, &mut r, fmt | DT_NOPREFIX);
+    SelectObject(dc, of);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = core::mem::zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let info = with(|s| {
+        let boxes: Vec<HWND> = s
+            .ctls
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::Edit | Kind::ReadOnly) && (c.page < 0 || c.page as usize == s.page))
+            .map(|c| c.hwnd)
+            .collect();
+        (s.sc, s.font_title, s.font_small, boxes)
+    });
+    if let Some((sc, f_title, f_small, boxes)) = info {
+        let mut client: RECT = core::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        // Barra lateral.
+        let side = RECT { left: 0, top: 0, right: (SIDE_W * sc) as i32, bottom: client.bottom };
+        let br = CreateSolidBrush(C_SIDE);
+        FillRect(dc, &side, br);
+        DeleteObject(br as HGDIOBJ);
+        let s = |v: f32| (v * sc) as i32;
+        draw_text(dc, "Navi", RECT { left: s(24.0), top: s(18.0), right: side.right, bottom: s(46.0) }, f_title, C_TEXT, DT_SINGLELINE);
+        draw_text(dc, "Configuración", RECT { left: s(24.0), top: s(44.0), right: side.right, bottom: s(62.0) }, f_small, C_MUTED, DT_SINGLELINE);
+        draw_text(dc, "Los cambios se aplican\nal guardar.", RECT { left: s(24.0), top: client.bottom - s(64.0), right: side.right - s(8.0), bottom: client.bottom - s(16.0) }, f_small, C_MUTED, 0);
+        // Recuadros redondeados detrás de las cajas de texto.
+        for h in boxes {
+            let mut r: RECT = core::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            MapWindowPoints(null_mut(), hwnd, pts.as_mut_ptr(), 2);
+            let r = RECT { left: pts[0].x - s(8.0), top: pts[0].y - s(6.0), right: pts[1].x + s(8.0), bottom: pts[1].y + s(6.0) };
+            rrect(dc, r, s(10.0), C_FIELD, Some(C_FIELD_HI));
+        }
+    }
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn draw_item(d: &DRAWITEMSTRUCT) {
+    let Some((kind, f, f_bold, page)) = with(|s| {
+        let kind = s.ctls.iter().find(|c| c.hwnd == d.hwndItem).map(|c| c.kind).unwrap_or(Kind::Button);
+        (kind, s.font, s.font_bold, s.page)
+    }) else {
+        return;
+    };
+    let dc = d.hDC;
+    let r = d.rcItem;
+    let pressed = d.itemState & ODS_SELECTED != 0;
+    let focus = d.itemState & ODS_FOCUS != 0;
+    let n = GetWindowTextLengthW(d.hwndItem);
+    let mut buf = vec![0u16; n as usize + 1];
+    GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
+    let text = String::from_utf16_lossy(&buf[..n as usize]);
+    let h = r.bottom - r.top;
+
+    match kind {
+        Kind::Tab => {
+            let br = CreateSolidBrush(C_SIDE);
+            FillRect(dc, &r, br);
+            DeleteObject(br as HGDIOBJ);
+            let selected = d.CtlID as i32 - ID_TAB0 == page as i32;
+            if selected {
+                rrect(dc, r, h / 3, C_FIELD, None);
+                let bar = RECT { left: r.left + 2, top: r.top + h / 4, right: r.left + 6, bottom: r.bottom - h / 4 };
+                rrect(dc, bar, 4, C_ACCENT, None);
+            }
+            let tr = RECT { left: r.left + h / 2, ..r };
+            draw_text(dc, &text, tr, f_bold, if selected { C_TEXT } else { C_MUTED }, DT_SINGLELINE | DT_VCENTER);
+        }
+        Kind::Toggle => {
+            let br = CreateSolidBrush(C_BG);
+            FillRect(dc, &r, br);
+            DeleteObject(br as HGDIOBJ);
+            let on = GetWindowLongPtrW(d.hwndItem, GWLP_USERDATA) != 0;
+            let (pw, ph) = (h * 13 / 10, h * 7 / 10);
+            let py = r.top + (h - ph) / 2;
+            let pill = RECT { left: r.left, top: py, right: r.left + pw, bottom: py + ph };
+            rrect(dc, pill, ph, if on { C_ACCENT } else { C_FIELD_HI }, focus.then_some(C_TEXT));
+            let k = ph - 6;
+            let kx = if on { pill.right - 3 - k } else { pill.left + 3 };
+            rrect(dc, RECT { left: kx, top: py + 3, right: kx + k, bottom: py + 3 + k }, k, if on { C_ACCENT_TEXT } else { C_MUTED }, None);
+            let tr = RECT { left: pill.right + h / 2, ..r };
+            draw_text(dc, &text, tr, f, C_TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        _ => {
+            let br = CreateSolidBrush(C_BG);
+            FillRect(dc, &r, br);
+            DeleteObject(br as HGDIOBJ);
+            let primary = kind == Kind::Primary;
+            let fill = match (primary, pressed) {
+                (true, false) => C_ACCENT,
+                (true, true) => cref(100, 160, 205),
+                (false, false) => C_FIELD,
+                (false, true) => C_FIELD_HI,
+            };
+            let border = if focus { Some(C_ACCENT) } else if primary { None } else { Some(C_FIELD_HI) };
+            rrect(dc, r, h / 2, fill, border);
+            let color = if primary { C_ACCENT_TEXT } else { C_TEXT };
+            draw_text(dc, &text, r, if primary { f_bold } else { f }, color, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => {
+            let mut r: RECT = core::mem::zeroed();
+            GetClientRect(hwnd, &mut r);
+            match with(|s| s.br_bg) {
+                Some(br) => FillRect(wp as HDC, &r, br),
+                None => 0,
+            };
+            1
+        }
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
+        WM_DRAWITEM => {
+            draw_item(&*(lp as *const DRAWITEMSTRUCT));
+            1
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let dc = wp as HDC;
+            SetTextColor(dc, C_TEXT);
+            SetBkColor(dc, C_FIELD);
+            with(|s| s.br_field as LRESULT).unwrap_or(0)
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = wp as HDC;
+            let ctl = lp as HWND;
+            let r = with(|s| {
+                let kind = s.ctls.iter().find(|c| c.hwnd == ctl).map(|c| (c.kind, c.id));
+                match kind {
+                    Some((Kind::ReadOnly, _)) | Some((Kind::Combo, _)) => (C_TEXT, C_FIELD, s.br_field),
+                    Some((Kind::Muted, _)) => (C_MUTED, C_BG, s.br_bg),
+                    Some((_, ID_STATUS)) => (if s.status_err { C_ERR } else { C_OK }, C_BG, s.br_bg),
+                    _ => (C_TEXT, C_BG, s.br_bg),
+                }
+            });
+            match r {
+                Some((fg, bg, br)) => {
+                    SetTextColor(dc, fg);
+                    SetBkColor(dc, bg);
+                    br as LRESULT
+                }
+                None => DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as i32;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+            on_command(id, code);
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            // Liberar GDI. (No PostQuitMessage: la app sigue corriendo.)
+            if let Some(s) = ST.with(|s| s.borrow_mut().take()) {
+                for o in [s.font, s.font_bold, s.font_title, s.font_small] {
+                    DeleteObject(o as HGDIOBJ);
+                }
+                DeleteObject(s.br_field as HGDIOBJ);
+                DeleteObject(s.br_bg as HGDIOBJ);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
