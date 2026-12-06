@@ -1,13 +1,14 @@
 //! Ventana de configuración (se abre con ⋯ en el globo o desde el ícono de la bandeja).
 //! Win32 puro con controles nativos pintados en el mismo azul oscuro del globo:
-//! barra lateral con 4 páginas (General · Mensajes · Botones · Sonido).
+//! barra lateral con 5 páginas (General · Mensajes · Botones · Sonido · Hada).
 //! Al guardar escribe config.toml y avisa a la ventana principal con `WM_SETTINGS`.
 //! Nunca toca el estado de la app directamente: trabaja sobre una copia de la config.
 
 use crate::config::{self, Config, Position};
 use crate::engine::Texts;
+use crate::fairy::Fairy;
 use crate::sound;
-use crate::win::{make_icon, wide, Tint};
+use crate::win::{make_icon, wide};
 use core::ptr::null_mut;
 use std::cell::RefCell;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -28,6 +29,8 @@ pub const SET_SAVED: usize = 1;
 pub const SET_PREVIEW: usize = 2;
 
 const SS_CENTERIMAGE: u32 = 0x200;
+/// STATIC alineado a la derecha (0x2). No viene en los `use` de GDI.
+const SS_RIGHT: u32 = 0x2;
 
 // ───────────── IDs ─────────────
 
@@ -62,7 +65,15 @@ const ID_FILE: i32 = 304;
 const ID_BROWSE: i32 = 305;
 const ID_CLEAR: i32 = 306;
 
-const PAGES: [&str; 4] = ["General", "Mensajes", "Botones", "Sonido"];
+/// Tarjetas de hada: ID_FAIRY0 + índice en `Fairy::ALL`.
+const ID_FAIRY0: i32 = 600;
+const ID_PNG: i32 = 610;
+const ID_PNG_BROWSE: i32 = 611;
+const ID_PNG_CLEAR: i32 = 612;
+const ID_FPS: i32 = 613;
+const ID_PREVIEW_FAIRY: i32 = 614;
+
+const PAGES: [&str; 5] = ["General", "Mensajes", "Botones", "Sonido", "Hada"];
 const VOLUMES: [u8; 4] = [100, 75, 50, 25];
 
 /// Filas de la página Mensajes: (situación, prefijo de clave).
@@ -108,6 +119,8 @@ const C_OK: u32 = cref(130, 210, 150);
 enum Kind {
     Label,
     Muted,
+    /// Texto de ayuda de varias líneas (sin `SS_CENTERIMAGE`, para que haga word-wrap).
+    Help,
     Edit,
     ReadOnly,
     Combo,
@@ -115,6 +128,7 @@ enum Kind {
     Button,
     Primary,
     Tab,
+    Card,
 }
 
 struct Ctl {
@@ -184,7 +198,8 @@ pub fn open(hinst: HINSTANCE, main: HWND, cfg: Config, sc: f32) {
     }
     unsafe {
         let class = wide("NaviSettings");
-        let icon = make_icon(Tint::Active, 32);
+        let color = cfg.fairy.style().color;
+        let icon = make_icon(color, 32);
         let br_bg = CreateSolidBrush(C_BG);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -219,7 +234,7 @@ pub fn open(hinst: HINSTANCE, main: HWND, cfg: Config, sc: f32) {
         }
         let dark: i32 = 1;
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const i32 as _, 4);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, make_icon(Tint::Active, 16) as LPARAM);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, make_icon(color, 16) as LPARAM);
 
         let st = St {
             hwnd,
@@ -256,7 +271,7 @@ fn add(class: &str, text: &str, id: i32, page: i8, kind: Kind, x: f32, y: f32, w
     // (CreateWindowEx/SendMessage pueden mandar mensajes de vuelta a esta ventana).
     let Some((parent, sc, cur, f)) = with(|s| {
         let f = match kind {
-            Kind::Muted => s.font_small,
+            Kind::Muted | Kind::Help => s.font_small,
             Kind::Tab | Kind::Primary => s.font_bold,
             _ => s.font,
         };
@@ -268,12 +283,16 @@ fn add(class: &str, text: &str, id: i32, page: i8, kind: Kind, x: f32, y: f32, w
     let style = WS_CHILD
         | visible
         | match kind {
+            // El status del pie va pegado a los botones (alineado a la derecha).
+            Kind::Label if id == ID_STATUS => SS_RIGHT | SS_CENTERIMAGE,
             Kind::Label | Kind::Muted => SS_CENTERIMAGE,
+            // STATIC normal: SS_LEFT por defecto, con salto de línea automático.
+            Kind::Help => 0,
             Kind::Edit => WS_TABSTOP | ES_AUTOHSCROLL as u32,
             Kind::ReadOnly => ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
             Kind::Combo => WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             Kind::Tab => BS_OWNERDRAW as u32,
-            Kind::Toggle | Kind::Button | Kind::Primary => WS_TABSTOP | BS_OWNERDRAW as u32,
+            Kind::Toggle | Kind::Button | Kind::Primary | Kind::Card => WS_TABSTOP | BS_OWNERDRAW as u32,
         };
     let (x, y, w, h) = (x * sc, y * sc, w * sc, h * sc);
     let hwnd = unsafe {
@@ -329,7 +348,7 @@ fn build() {
     // ── General ──
     let g = 0i8;
     let cx = X0 + 260.0;
-    let step = 40.0;
+    let step = 37.0;
     let mut y = 20.0;
     let positions: Vec<&str> = Position::ALL.iter().map(|p| p.label()).collect();
     label("Lugar en la pantalla", g, y);
@@ -411,8 +430,37 @@ fn build() {
     add("STATIC", "Si eliges un archivo, suena en lugar del integrado. El volumen aplica a los dos.",
         -1, s, Kind::Muted, X0, y, X1 - X0, 22.0);
 
+    // ── Hada ──
+    let h = 4i8;
+    let cw = (X1 - X0 - 3.0 * 12.0) / 4.0;
+    for (i, fairy) in Fairy::ALL.iter().enumerate() {
+        let x = X0 + i as f32 * (cw + 12.0);
+        add("BUTTON", fairy.label(), ID_FAIRY0 + i as i32, h, Kind::Card, x, 20.0, cw, 104.0);
+    }
+    let mut y = 140.0;
+    add("STATIC", "Mi animación (PNG)", -1, h, Kind::Label, X0, y, X1 - X0, 22.0);
+    y += 26.0;
+    add("EDIT", "", ID_PNG, h, Kind::ReadOnly, X0 + 8.0, y + 6.0, X1 - X0 - 216.0, 20.0);
+    add("BUTTON", "Elegir…", ID_PNG_BROWSE, h, Kind::Button, X1 - 196.0, y - 1.0, 96.0, 34.0);
+    add("BUTTON", "Quitar", ID_PNG_CLEAR, h, Kind::Button, X1 - 92.0, y - 1.0, 92.0, 34.0);
+    y += 38.0;
+    label("Cuadros por segundo", h, y);
+    edit(ID_FPS, h, cx, y, 90.0);
+    // 12 px debajo de la caja de FPS; varias líneas con word-wrap.
+    y += 38.0;
+    add(
+        "STATIC",
+        "Para usar tu propia hada: haz un PNG con fondo transparente y pon los cuadros de la animación \
+         uno al lado del otro, todos cuadrados (por ejemplo, 8 cuadros de 128×128 → imagen de 1024×128). \
+         Elígelo aquí y ajusta los cuadros por segundo. Un PNG de un solo cuadro sirve como imagen fija.",
+        -1, h, Kind::Help, X0, y, X1 - X0, 72.0,
+    );
+    y += 80.0;
+    add("BUTTON", "Vista previa del hada", ID_PREVIEW_FAIRY, h, Kind::Button, X0, y, 210.0, 34.0);
+
     // ── Pie ──
-    add("STATIC", "", ID_STATUS, -1, Kind::Label, X0, FOOT_Y, X1 - X0 - 350.0, 36.0);
+    // Fila propia encima de los botones, a todo el ancho y alineada a la derecha.
+    add("STATIC", "", ID_STATUS, -1, Kind::Label, X0, FOOT_Y - 34.0, X1 - X0, 26.0);
     add("BUTTON", "Restablecer", ID_RESET, -1, Kind::Button, X1 - 336.0, FOOT_Y, 116.0, 36.0);
     add("BUTTON", "Cancelar", ID_CANCEL, -1, Kind::Button, X1 - 212.0, FOOT_Y, 100.0, 36.0);
     add("BUTTON", "Guardar", ID_SAVE, -1, Kind::Primary, X1 - 104.0, FOOT_Y, 104.0, 36.0);
@@ -461,6 +509,23 @@ fn set_toggle(id: i32, on: bool) {
 
 fn get_toggle(id: i32) -> bool {
     unsafe { GetWindowLongPtrW(item(id), GWLP_USERDATA) != 0 }
+}
+
+/// Marca una tarjeta de hada y desmarca las demás.
+fn select_fairy(f: Fairy) {
+    for (i, fairy) in Fairy::ALL.iter().enumerate() {
+        set_toggle(ID_FAIRY0 + i as i32, *fairy == f);
+    }
+}
+
+/// Hada marcada en las tarjetas (Navi si no hay ninguna).
+fn selected_fairy() -> Fairy {
+    Fairy::ALL
+        .iter()
+        .enumerate()
+        .find(|(i, _)| get_toggle(ID_FAIRY0 + *i as i32))
+        .map(|(_, f)| *f)
+        .unwrap_or(Fairy::Navi)
 }
 
 fn set_combo(id: i32, idx: usize) {
@@ -512,6 +577,11 @@ fn load(c: &Config, page: Option<usize>) {
         set_combo(ID_VOLUME, vi);
         set_text(ID_FILE, &c.sound_file);
     }
+    if on(4) {
+        select_fairy(c.fairy);
+        set_text(ID_PNG, &c.fairy_png);
+        set_text(ID_FPS, &num(c.fairy_fps));
+    }
 }
 
 /// Error de validación: (control, mensaje).
@@ -553,6 +623,12 @@ fn read() -> Result<Config, Invalid> {
     c.sound_preset = get_combo(ID_PRESET).min(sound::PRESETS.len() - 1) as u8;
     c.sound_volume = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
     c.sound_file = get_text(ID_FILE).trim().to_string();
+    c.fairy = selected_fairy();
+    c.fairy_png = get_text(ID_PNG).trim().to_string();
+    c.fairy_fps = read_num(ID_FPS, "Cuadros por segundo", 1.0, 60.0)?;
+    if c.fairy == Fairy::Custom && c.fairy_png.is_empty() {
+        return Err((ID_PNG, "Elige tu PNG u otra hada.".into()));
+    }
     Ok(c)
 }
 
@@ -608,15 +684,15 @@ fn close() {
     }
 }
 
-fn browse() {
+fn browse(target_id: i32, filter: &str, title: &str, ok: &str) {
     let owner = hwnd();
     let mut buf = [0u16; 520];
-    let current = wide(&get_text(ID_FILE));
+    let current = wide(&get_text(target_id));
     let n = current.len().min(buf.len() - 1);
     buf[..n].copy_from_slice(&current[..n]);
     buf[buf.len() - 1] = 0;
-    let filter: Vec<u16> = "Sonido WAV (*.wav)\0*.wav\0\0".encode_utf16().collect();
-    let title = wide("Elige un sonido para Navi");
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title = wide(title);
     let mut ofn: OPENFILENAMEW = unsafe { core::mem::zeroed() };
     ofn.lStructSize = core::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
@@ -626,11 +702,24 @@ fn browse() {
     ofn.lpstrTitle = title.as_ptr();
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     // Diálogo modal: bombea mensajes, así que no se tiene prestado el estado aquí.
-    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
-        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        let path = String::from_utf16_lossy(&buf[..end]);
-        set_text(ID_FILE, &path);
-        status("Archivo elegido. Pruébalo con ▶.", false);
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return;
+    }
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..end]);
+    if target_id == ID_PNG {
+        match crate::sprite::load(&path, 84) {
+            Ok(sp) => {
+                set_text(ID_PNG, &path);
+                select_fairy(Fairy::Custom);
+                status(&format!("PNG listo: {} cuadros.", sp.frames.len()), false);
+            }
+            // Si falla, se conserva la ruta anterior.
+            Err(e) => status(&format!("No se pudo cargar el PNG: {e}"), true),
+        }
+    } else {
+        set_text(target_id, &path);
+        status(ok, false);
     }
 }
 
@@ -643,18 +732,31 @@ fn on_command(id: i32, code: u32) {
         return;
     }
     match id {
+        ID_FAIRY0..=603 => {
+            if let Some(f) = Fairy::ALL.get((id - ID_FAIRY0) as usize) {
+                select_fairy(*f);
+            }
+        }
         ID_CHECKINS | ID_SOUND | ID_AUTOSTART | ID_WELCOME => set_toggle(id, !get_toggle(id)),
         ID_PLAY => {
             let preset = get_combo(ID_PRESET) as u8;
             let vol = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
             sound::play(preset, vol, get_text(ID_FILE).trim());
         }
-        ID_BROWSE => browse(),
+        ID_BROWSE => browse(ID_FILE, "Sonido WAV (*.wav)\0*.wav\0\0", "Elige un sonido para Navi", "Archivo elegido. Pruébalo con ▶."),
+        ID_PNG_BROWSE => browse(ID_PNG, "Imagen PNG (*.png)\0*.png\0\0", "Elige la animación de tu hada", ""),
         ID_CLEAR => {
             set_text(ID_FILE, "");
             status("Se usará el sonido integrado.", false);
         }
-        ID_PREVIEW => {
+        ID_PNG_CLEAR => {
+            set_text(ID_PNG, "");
+            if selected_fairy() == Fairy::Custom {
+                select_fairy(Fairy::Navi);
+            }
+            status("Se usará el hada elegida.", false);
+        }
+        ID_PREVIEW | ID_PREVIEW_FAIRY => {
             if let Some(c) = read_or_complain() {
                 let main = with(|s| s.main).unwrap_or(null_mut());
                 let p = Box::into_raw(Box::new(c));
@@ -714,6 +816,28 @@ unsafe fn draw_text(dc: HDC, t: &str, mut r: RECT, font: HFONT, color: u32, fmt:
     SelectObject(dc, of);
 }
 
+/// Mezcla dos COLORREF (BGR) al estilo del overlay.
+fn mixc(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let x = ((a >> s) & 0xFF) as f32;
+        let y = ((b >> s) & 0xFF) as f32;
+        ((x + (y - x) * t).round() as u32 & 0xFF) << s
+    };
+    ch(0) | ch(8) | ch(16)
+}
+
+unsafe fn ellipse_fill(dc: HDC, cx: i32, cy: i32, rx: i32, ry: i32, color: u32) {
+    let br = CreateSolidBrush(color);
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let ob = SelectObject(dc, br as HGDIOBJ);
+    let op = SelectObject(dc, pen as HGDIOBJ);
+    Ellipse(dc, cx - rx, cy - ry, cx + rx, cy + ry);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br as HGDIOBJ);
+    DeleteObject(pen as HGDIOBJ);
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = core::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
@@ -752,9 +876,9 @@ unsafe fn paint(hwnd: HWND) {
 }
 
 unsafe fn draw_item(d: &DRAWITEMSTRUCT) {
-    let Some((kind, f, f_bold, page)) = with(|s| {
+    let Some((kind, f, f_bold, page, sc)) = with(|s| {
         let kind = s.ctls.iter().find(|c| c.hwnd == d.hwndItem).map(|c| c.kind).unwrap_or(Kind::Button);
-        (kind, s.font, s.font_bold, s.page)
+        (kind, s.font, s.font_bold, s.page, s.sc)
     }) else {
         return;
     };
@@ -796,6 +920,42 @@ unsafe fn draw_item(d: &DRAWITEMSTRUCT) {
             rrect(dc, RECT { left: kx, top: py + 3, right: kx + k, bottom: py + 3 + k }, k, if on { C_ACCENT_TEXT } else { C_MUTED }, None);
             let tr = RECT { left: pill.right + h / 2, ..r };
             draw_text(dc, &text, tr, f, C_TEXT, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+        Kind::Card => {
+            let selected = GetWindowLongPtrW(d.hwndItem, GWLP_USERDATA) != 0;
+            // Esquinas: se pinta todo el rectángulo con el fondo antes del borde redondeado.
+            let br = CreateSolidBrush(C_BG);
+            FillRect(dc, &r, br);
+            DeleteObject(br as HGDIOBJ);
+            // Borde grueso: se pinta el color del borde y encima el fondo interior.
+            let bw = if selected { (2.0 * sc).round() as i32 } else { 1 };
+            let radius = (12.0 * sc) as i32;
+            rrect(dc, r, radius, if selected { C_ACCENT } else { C_FIELD_HI }, None);
+            let inner = RECT { left: r.left + bw, top: r.top + bw, right: r.right - bw, bottom: r.bottom - bw };
+            rrect(dc, inner, (radius - bw).max(2), C_FIELD, None);
+            let fairy = Fairy::ALL.get((d.CtlID as i32 - ID_FAIRY0) as usize).copied().unwrap_or(Fairy::Navi);
+            let (cx, cy) = ((r.left + r.right) / 2, r.top + (40.0 * sc) as i32);
+            if fairy == Fairy::Custom {
+                let box_r = RECT {
+                    left: cx - (28.0 * sc) as i32,
+                    top: cy - (14.0 * sc) as i32,
+                    right: cx + (28.0 * sc) as i32,
+                    bottom: cy + (14.0 * sc) as i32,
+                };
+                rrect(dc, box_r, (8.0 * sc) as i32, C_FIELD_HI, None);
+                draw_text(dc, "PNG", box_r, f_bold, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                let (cr, cg, cb) = fairy.style().color;
+                let base = cref(cr, cg, cb);
+                let wing = mixc(cref(205, 215, 232), C_FIELD, 0.5);
+                // Orden: halo, alas arriba a los lados y núcleo encima.
+                ellipse_fill(dc, cx, cy, (22.0 * sc) as i32, (22.0 * sc) as i32, mixc(base, C_FIELD, 0.6));
+                ellipse_fill(dc, cx - (11.0 * sc) as i32, cy - (9.0 * sc) as i32, (9.0 * sc) as i32, (6.0 * sc) as i32, wing);
+                ellipse_fill(dc, cx + (11.0 * sc) as i32, cy - (9.0 * sc) as i32, (9.0 * sc) as i32, (6.0 * sc) as i32, wing);
+                ellipse_fill(dc, cx, cy, (9.0 * sc) as i32, (9.0 * sc) as i32, mixc(base, cref(255, 255, 255), 0.5));
+            }
+            let name_r = RECT { left: r.left, top: r.bottom - (30.0 * sc) as i32, right: r.right, bottom: r.bottom - (8.0 * sc) as i32 };
+            draw_text(dc, &text, name_r, f_bold, C_TEXT, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
         _ => {
             let br = CreateSolidBrush(C_BG);
@@ -848,7 +1008,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let kind = s.ctls.iter().find(|c| c.hwnd == ctl).map(|c| (c.kind, c.id));
                 match kind {
                     Some((Kind::ReadOnly, _)) | Some((Kind::Combo, _)) => (C_TEXT, C_FIELD, s.br_field),
-                    Some((Kind::Muted, _)) => (C_MUTED, C_BG, s.br_bg),
+                    Some((Kind::Muted, _)) | Some((Kind::Help, _)) => (C_MUTED, C_BG, s.br_bg),
                     Some((_, ID_STATUS)) => (if s.status_err { C_ERR } else { C_OK }, C_BG, s.br_bg),
                     _ => (C_TEXT, C_BG, s.br_bg),
                 }

@@ -41,11 +41,19 @@ impl Tint {
             Tint::Break => (120, 210, 140),
         }
     }
+
+    /// El color del hada si está activa; si no, el propio del estado.
+    pub fn rgb_with(self, active: (u8, u8, u8)) -> (u8, u8, u8) {
+        match self {
+            Tint::Active => active,
+            _ => self.rgb(),
+        }
+    }
 }
 
 /// Dibuja un hada (núcleo brillante + halo + alitas) en un ícono ARGB de `size` px.
-pub fn make_icon(tint: Tint, size: i32) -> HICON {
-    let (cr, cg, cb) = tint.rgb();
+pub fn make_icon(rgb: (u8, u8, u8), size: i32) -> HICON {
+    let (cr, cg, cb) = rgb;
     unsafe {
         let mut bi: BITMAPINFO = core::mem::zeroed();
         bi.bmiHeader.biSize = core::mem::size_of::<BITMAPINFOHEADER>() as u32;

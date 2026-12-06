@@ -6,7 +6,9 @@
 //! - Clics → PostMessage(`WM_OVERLAY`) a la ventana principal, para evitar reentradas.
 
 use crate::config::Position;
+use crate::fairy::{Fairy, Style};
 use crate::signals::now_ms;
+use crate::sprite::Sprite;
 use crate::win::{wide, Tint};
 use core::ptr::null_mut;
 use std::cell::RefCell;
@@ -156,6 +158,10 @@ struct Ov {
     menu_hover: bool,
     tracking: bool,
     tint: Tint,
+    style: Style,
+    fairy: Fairy,
+    sprite: Option<Sprite>,
+    fps: f32,
 
     pos: POINT,
     shown_at: u64,
@@ -242,6 +248,10 @@ pub fn create(hinst: HINSTANCE, main: HWND, sc: f32) {
             title: String::new(), body: String::new(), hint: String::new(),
             options: Vec::new(), selected: None, hover: None, close_hover: false, menu_hover: false, tracking: false,
             tint: Tint::Active,
+            style: Fairy::Navi.style(),
+            fairy: Fairy::Navi,
+            sprite: None,
+            fps: 0.0,
             pos: POINT { x: 0, y: 0 },
             shown_at: 0, guard_ms: 800, visible: false, hiding_at: None, phase: 0.0,
             engaged: false, prev_fg: null_mut(),
@@ -260,6 +270,7 @@ pub struct Content<'a> {
     pub options: &'a [&'a str],
     pub hint: &'a str,
     pub tint: Tint,
+    pub fairy: Fairy,
     pub guard_ms: u64,
     pub position: Position,
 }
@@ -271,6 +282,10 @@ pub fn show(c: Content) {
         o.hint = c.hint.to_string();
         o.options = c.options.iter().map(|t| t.to_string()).collect();
         o.tint = c.tint;
+        o.fairy = c.fairy;
+        let style = c.fairy.style();
+        o.dirty |= o.style != style;
+        o.style = style;
         o.guard_ms = c.guard_ms;
         o.dirty = true;
         o.hiding_at = None;
@@ -299,6 +314,19 @@ pub fn show(c: Content) {
             SetTimer(hwnd, ANIM_TIMER, FRAME_MS, None);
         }
     }
+}
+
+/// PNG de la hada propia (None = dibujo procedural) y sus cuadros por segundo.
+pub fn set_sprite(sprite: Option<Sprite>, fps: f32) {
+    with(|o| {
+        o.sprite = sprite;
+        o.fps = fps;
+    });
+}
+
+/// Lado en píxeles del PNG de la hada, según el DPI de la ventana.
+pub fn fairy_px() -> i32 {
+    with(|o| (84.0 * o.sc).round() as i32).unwrap_or(84)
 }
 
 /// Oculta con un fundido corto (y devuelve el foco si estabas dentro del globo).
@@ -500,7 +528,7 @@ unsafe fn render_base(o: &mut Ov) {
     let mut base = core::mem::take(&mut o.base);
     base.fill(0);
     // Color del estado, desaturado para que el globo se vea tranquilo.
-    let tint = mix(o.tint.rgb(), (150, 160, 185), 0.35);
+    let tint = mix(o.tint.rgb_with(o.style.color), (150, 160, 185), 0.35);
     {
         let mut cv = Canvas { w: o.w, h: o.h, px: &mut base };
         let (bx0, by0, bx1, by1) = bubble_rect(o.options.len(), sc);
@@ -561,16 +589,26 @@ unsafe fn render_base(o: &mut Ov) {
 }
 
 fn draw_fairy(cv: &mut Canvas, o: &Ov) {
+    // Hada propia con PNG: se pinta el cuadro en vez del hada procedural.
+    if o.fairy == Fairy::Custom {
+        if let Some(sp) = &o.sprite {
+            draw_sprite(cv, o, sp);
+            return;
+        }
+    }
     let sc = o.sc;
     let p = o.phase;
-    let tint = mix(o.tint.rgb(), (150, 160, 185), 0.25);
-    let cx = s(FAIRY_X + (p * 0.45).sin() * 4.0, sc);
-    let cy = s(FAIRY_Y + p.sin() * 5.0, sc);
+    let st = o.style;
+    // Activa se ve más viva; los demás estados quedan más apagados.
+    let k = if o.tint == Tint::Active { 0.10 } else { 0.25 };
+    let tint = mix(o.tint.rgb_with(st.color), (150, 160, 185), k);
+    let cx = s(FAIRY_X + (p * 0.45).sin() * 4.0 * st.bob + st.jitter * ((p * 5.3).sin() * 1.6 + (p * 8.9).sin() * 0.9), sc);
+    let cy = s(FAIRY_Y + p.sin() * 5.0 * st.bob + st.jitter * (p * 6.1).cos() * 1.4, sc);
     let pulse = 1.0 + 0.07 * (p * 1.7).sin();
-    cv.glow(cx, cy, s(48.0, sc) * pulse, tint, 0.38);
+    cv.glow(cx, cy, s(48.0, sc) * st.halo * pulse, tint, st.halo_alpha);
     cv.glow(cx, cy, s(22.0, sc), mix(tint, WHITE, 0.4), 0.45);
     // Alas que aletean (el ancho oscila).
-    let flap = 0.55 + 0.45 * (p * 7.0).sin().abs();
+    let flap = 0.55 + 0.45 * (p * 7.0 * st.flap).sin().abs();
     let wing = (205, 215, 232);
     cv.ellipse(cx - s(15.0, sc), cy - s(11.0, sc), s(14.0, sc) * flap, s(9.0, sc), wing, 0.4);
     cv.ellipse(cx + s(15.0, sc), cy - s(11.0, sc), s(14.0, sc) * flap, s(9.0, sc), wing, 0.4);
@@ -580,11 +618,42 @@ fn draw_fairy(cv: &mut Canvas, o: &Ov) {
     cv.ellipse(cx, cy, s(10.0, sc), s(10.0, sc), mix(tint, WHITE, 0.3), 0.95);
     cv.ellipse(cx, cy, s(5.0, sc), s(5.0, sc), mix(tint, WHITE, 0.75), 1.0);
     // Destellos orbitando.
-    for k in 0..3 {
+    for k in 0..st.sparks {
         let ang = p * (0.9 + k as f32 * 0.35) + k as f32 * 2.1;
         let r = s(30.0 + k as f32 * 6.0, sc);
         let tw = 0.5 + 0.5 * (p * 3.0 + k as f32).sin();
         cv.ellipse(cx + ang.cos() * r, cy + ang.sin() * r * 0.6, s(1.8, sc), s(1.8, sc), WHITE, 0.4 + 0.5 * tw);
+    }
+}
+
+/// Pinta el cuadro actual del PNG centrado en el hada, con su flotación.
+fn draw_sprite(cv: &mut Canvas, o: &Ov, sp: &Sprite) {
+    let n = sp.frames.len();
+    if n == 0 {
+        return;
+    }
+    let sc = o.sc;
+    let p = o.phase;
+    let st = o.style;
+    let cx = s(FAIRY_X + (p * 0.45).sin() * 4.0 * st.bob + st.jitter * ((p * 5.3).sin() * 1.6 + (p * 8.9).sin() * 0.9), sc);
+    let cy = s(FAIRY_Y + p.sin() * 5.0 * st.bob + st.jitter * (p * 6.1).cos() * 1.4, sc);
+    let idx = ((now_ms() as f64 / 1000.0 * o.fps as f64) as usize) % n;
+    let frame = &sp.frames[idx];
+    let half = sp.size as f32 / 2.0;
+    let (x0, y0) = ((cx - half).round() as i32, (cy - half).round() as i32);
+    for y in 0..sp.size {
+        for x in 0..sp.size {
+            let px = frame[(y * sp.size + x) as usize];
+            let a = px >> 24;
+            if a == 0 {
+                continue;
+            }
+            // Premultiplicado → color normal; el alfa va aparte.
+            let r = (((px >> 16) & 0xFF) * 255 / a) as u8;
+            let g = (((px >> 8) & 0xFF) * 255 / a) as u8;
+            let b = ((px & 0xFF) * 255 / a) as u8;
+            cv.blend(x0 + x, y0 + y, (r, g, b), a as f32 / 255.0);
+        }
     }
 }
 

@@ -21,8 +21,21 @@ Clic en **⋯** en el globo del hada, *Configuración…* en el ícono de la ban
 - **General**: lugar en la pantalla, tiempos de la alarma y los check-ins, duración de la pausa, vista previa.
 - **Mensajes** y **Botones**: todos los textos del hada (con `{min}`, `{n}`, `{max}`).
 - **Sonido**: 4 sonidos integrados (la campanita es la default) o un `.wav` propio, con volumen.
+- **Hada**: Navi (azul), Taya (amarilla), Tael (morado oscuro) o tu propia animación en PNG.
 
 Todo se guarda en `%APPDATA%\navi\config.toml`, que también se puede editar a mano (*Recargar configuración*).
+
+### Elegir hada
+
+En **Configuración › Hada** puedes elegir entre las tres hadas de Navi:
+
+- **Navi** (azul): la de siempre.
+- **Taya** (amarilla): aletea más rápido y se mueve inquieta.
+- **Tael** (morado oscuro): flota despacio, con un halo más amplio.
+
+También puedes usar tu propia hada: haz un PNG con fondo transparente y pon los cuadros de la animación uno al lado del otro, todos cuadrados (por ejemplo, 8 cuadros de 128×128 → imagen de 1024×128). Elígelo aquí y ajusta los cuadros por segundo. Un PNG de un solo cuadro sirve como imagen fija.
+
+En `config.toml` las claves son `fairy` (`navi`, `taya`, `tael` o `custom`), `fairy_png` (ruta del PNG) y `fairy_fps` (cuadros por segundo, de 1 a 60).
 
 ## Compilar
 
@@ -43,6 +56,8 @@ El ejecutable queda en `target\release\navi.exe`.
 | `src/engine.rs` | Máquina de estados pura (alarma, check-ins, pausas) + tests |
 | `src/signals.rs` | Inactividad, gamepad, estado de Windows |
 | `src/audio.rs` | Qué app suena y si eso cuenta como "viendo algo" |
+| `src/fairy.rs` | Las hadas: color y estilo de movimiento |
+| `src/sprite.rs` | PNG en tira de la hada propia (carga con WIC) |
 | `src/overlay.rs` | El hada flotante (render propio con alfa por píxel) |
 | `src/settings.rs` | Ventana de configuración |
 | `src/tray.rs` | Ícono de bandeja y notificaciones |

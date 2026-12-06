@@ -4,6 +4,7 @@
 
 use crate::audio::{list, Rules};
 use crate::engine::{Texts, Timing};
+use crate::fairy::Fairy;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -48,6 +49,13 @@ pub struct Config {
     /// Minutos mínimos entre saludos.
     pub welcome_gap_min: f64,
     pub overlay_position: Position,
+
+    /// Qué hada flota en pantalla.
+    pub fairy: Fairy,
+    /// PNG con fondo transparente y cuadros cuadrados, uno al lado del otro (vacío = hada dibujada).
+    pub fairy_png: String,
+    /// Cuadros por segundo de la animación propia (1–60).
+    pub fairy_fps: f64,
 
     /// Modificadores que, junto con cualquier flecha, te meten al globo del hada.
     pub key_modifiers: String,
@@ -137,6 +145,9 @@ impl Default for Config {
             welcome: true,
             welcome_gap_min: 30.0,
             overlay_position: Position::TopCenter,
+            fairy: Fairy::default(),
+            fairy_png: String::new(),
+            fairy_fps: 12.0,
             key_modifiers: "Ctrl+Shift".into(),
             hotkey_pause: "Ctrl+Alt+N".into(),
             texts: Texts::default(),
@@ -221,6 +232,14 @@ sound_file = {file}
 # Saludo del hada al entrar a Windows o desbloquear, y minutos mínimos entre saludos
 welcome = {welcome}
 welcome_gap_min = {wgap}
+
+# ── Hada ──
+# navi (azul) | taya (amarilla) | tael (morado) | custom (tu PNG)
+fairy = "{fairy}"
+# PNG con fondo transparente y cuadros cuadrados uno al lado del otro (ancho = alto × cuadros)
+fairy_png = {png}
+# Cuadros por segundo de la animación propia
+fairy_fps = {fps}
 # Dónde flota el hada: top-center | center | top-left | top-right | bottom-left | bottom-right
 overlay_position = "{pos}"
 
@@ -262,6 +281,9 @@ hotkey_pause = {hk}
         file = q(&c.sound_file),
         welcome = c.welcome,
         wgap = c.welcome_gap_min,
+        fairy = c.fairy.key(),
+        png = q(&c.fairy_png),
+        fps = c.fairy_fps,
         pos = c.overlay_position.key(),
         mods = q(&c.key_modifiers),
         guard = c.answer_guard_ms,
@@ -360,6 +382,12 @@ pub fn parse(src: &str) -> (Config, Vec<String>) {
             "sound_file" => set(&mut c.sound_file, v.to_string()),
             "welcome" => boolean(v, &mut c.welcome),
             "welcome_gap_min" => num(v, &mut c.welcome_gap_min),
+            "fairy" => match Fairy::from_key(v) {
+                Some(f) => set(&mut c.fairy, f),
+                None => false,
+            },
+            "fairy_png" => set(&mut c.fairy_png, v.to_string()),
+            "fairy_fps" => num(v, &mut c.fairy_fps) && c.fairy_fps > 0.0 && c.fairy_fps <= 60.0,
             // Ya no hay notificaciones de Windows: la clave vieja se ignora.
             "toast" => true,
             // `overlay_corner` era el nombre anterior; se acepta por compatibilidad.
@@ -480,6 +508,11 @@ impl Config {
     pub fn notice_ms(&self) -> u64 {
         ms(self.notice_sec * 1_000.0).max(2_000)
     }
+
+    /// Cuadros por segundo de la animación propia, acotado a 1..=60.
+    pub fn fairy_fps(&self) -> f32 {
+        self.fairy_fps.clamp(1.0, 60.0) as f32
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +534,9 @@ mod tests {
         c.sound_preset = 2;
         c.sound_volume = 40;
         c.sound_file = r"C:\Users\yo\sonidos\hada #1.wav".into();
+        c.fairy = Fairy::Taya;
+        c.fairy_png = r"C:\x\mi hada #2.png".into();
+        c.fairy_fps = 8.0;
         c.active_hours = Some((8 * 60, 23 * 60 + 30));
         c.texts.alarm_body = "¡Oye! {min} min # sin moverte".into();
         c.texts.btn_tired = "Uf, pausa".into();
@@ -524,6 +560,13 @@ mod tests {
         assert_eq!(c.idle_threshold_min, 0.5);
         assert_eq!(c.active_hours, Some((480, 1410)));
         assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn invalid_fairy_warns_and_keeps_navi() {
+        let (c, w) = parse("fairy = dragon\n");
+        assert_eq!(c.fairy, Fairy::Navi);
+        assert_eq!(w.len(), 1);
     }
 
     #[test]

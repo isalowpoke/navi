@@ -33,7 +33,8 @@ opencode (v2.4+) usa un servicio compartido en segundo plano: la ventana de open
    - no usar audio ni assets de Nintendo.
 3. **Permisos:** las escrituras las apruebas tú en la ventana de opencode. Si prefieres que no te pregunte, Claude usa `--auto`.
 4. **Revisar:** después de cada paso, Claude lee el `git diff` y corre `cargo build --release` y `cargo test`. Si algo falla o no sigue la especificación, le manda la corrección en la misma sesión.
-5. **Cerrar la fase:** Claude verifica en vivo (arranca Navi y toma capturas con PrintWindow), hace commit en `develop`, hace push y espera tu visto bueno.
+5. **Compactar cada 2 pasos:** cada vez que opencode termina 2 pasos (y Claude ya los revisó), Claude le pide a opencode que compacte su sesión con `opencode api POST /api/session/<id>/compact`, para que no crezca demasiado. La compactación se hace antes del siguiente mensaje. El mensaje que sigue repite las reglas, porque después de compactar podría olvidarlas.
+6. **Cerrar la fase:** Claude verifica en vivo (arranca Navi y toma capturas con PrintWindow), hace commit en `develop`, hace push y espera tu visto bueno.
 
 ---
 
@@ -87,7 +88,8 @@ Cambios:
 
 ---
 
-## Fase 2 · Hadas (Navi, Taya, Tael) y animación propia
+## Fase 2 · Hadas (Navi, Taya, Tael) y animación propia ✅
+*El código lo escribió opencode en 6 pasos y Claude lo revisó y probó (compactando cada 2 pasos). El PNG se carga con WIC usando GUIDs definidos a mano, porque windows-sys 0.101 no trae la feature `Win32_Graphics_Imaging`.*
 
 ### 2a. Temas de hada
 - `enum Fairy { Navi, Taya, Tael, Custom }` en `src/fairy.rs` con un `Style`. Valores iniciales:

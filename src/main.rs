@@ -7,10 +7,12 @@ mod audio;
 mod autostart;
 mod config;
 mod engine;
+mod fairy;
 mod overlay;
 mod settings;
 mod signals;
 mod sound;
+mod sprite;
 mod stats;
 mod tray;
 mod win;
@@ -18,6 +20,7 @@ mod win;
 use config::Config;
 use core::ptr::null_mut;
 use engine::{fill, options, Action, Engine, Mode, PromptKind};
+use fairy::Fairy;
 use signals::{now_ms, Sampler, Why};
 use std::cell::RefCell;
 use tray::{Tray, WM_TRAY};
@@ -80,6 +83,8 @@ struct App {
     last_welcome: Option<u64>,
     /// Saludar en el próximo tick (después de que el motor limpie lo que quedó del bloqueo).
     welcome_pending: bool,
+    /// (hada, PNG) que el overlay tiene cargado ahora mismo; evita releer el PNG al cerrar avisos.
+    fairy_loaded: (Fairy, String),
 }
 
 thread_local! {
@@ -121,7 +126,11 @@ fn main() {
         let first_run = !config::path().exists();
         let (cfg, mut warnings) = config::load();
         let seed = now_ms() ^ (std::process::id() as u64) << 20;
-        let tray = Tray::new(hwnd);
+        let tray = Tray::new(hwnd, cfg.fairy.style().color);
+        if let Some(w) = load_fairy(&cfg) {
+            warnings.push(w);
+        }
+        let fairy_loaded = (cfg.fairy, cfg.fairy_png.clone());
         let mut engine = Engine::new(cfg.timing(), seed);
         engine.texts = cfg.texts.clone();
         let state = App {
@@ -138,6 +147,7 @@ fn main() {
             locked: false,
             last_welcome: None,
             welcome_pending: false,
+            fairy_loaded,
         };
         APP.with(|a| *a.borrow_mut() = Some(state));
 
@@ -218,34 +228,34 @@ fn labels_for(kind: PromptKind, c: &Config) -> Vec<String> {
 }
 
 fn show_prompt(kind: PromptKind, title: &str, body: &str) {
-    let Some((guard, position, hint, labels)) = app(|a| {
+    let Some((guard, position, hint, labels, fairy)) = app(|a| {
         a.prompt = Some(kind);
         a.local_until = None;
         let c = &a.cfg;
         let hint = format!("{} + flecha para responder con el teclado", c.key_modifiers);
-        (c.answer_guard_ms, c.overlay_position, hint, labels_for(kind, c))
+        (c.answer_guard_ms, c.overlay_position, hint, labels_for(kind, c), c.fairy)
     }) else {
         return;
     };
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
     // Todos los globos con el mismo estilo tranquilo del check-in (sin naranja de alarma).
     let tint = Tint::Active;
-    overlay::show(overlay::Content { title, body, options: &labels, hint: &hint, tint, guard_ms: guard, position });
+    overlay::show(overlay::Content { title, body, options: &labels, hint: &hint, tint, fairy, guard_ms: guard, position });
     set_answer_keys(true);
 }
 
 /// Aviso en el globo (sin botones). Se cierra solo, con un clic o con mod + flecha.
 fn notice(title: &str, body: &str) {
     let now = now_ms();
-    let Some((position, hint)) = app(|a| {
+    let Some((position, hint, fairy)) = app(|a| {
         a.prompt = None;
         a.local_until = Some(now + a.cfg.notice_ms());
         let hint = format!("Clic o {} + flecha para cerrar", a.cfg.key_modifiers);
-        (a.cfg.overlay_position, hint)
+        (a.cfg.overlay_position, hint, a.cfg.fairy)
     }) else {
         return;
     };
-    overlay::show(overlay::Content { title, body, options: &[], hint: &hint, tint: Tint::Active, guard_ms: 0, position });
+    overlay::show(overlay::Content { title, body, options: &[], hint: &hint, tint: Tint::Active, fairy, guard_ms: 0, position });
     set_answer_keys(true);
 }
 
@@ -271,6 +281,7 @@ fn preview(c: &Config) {
         options: &labels,
         hint: &hint,
         tint: Tint::Active,
+        fairy: c.fairy,
         guard_ms: 0,
         position: c.overlay_position,
     });
@@ -278,11 +289,47 @@ fn preview(c: &Config) {
     play_sound(c);
 }
 
+/// Carga el PNG del hada propia. Devuelve un aviso si no se pudo (se usa Navi mientras).
+fn load_fairy(c: &Config) -> Option<String> {
+    if c.fairy != Fairy::Custom {
+        overlay::set_sprite(None, c.fairy_fps());
+        return None;
+    }
+    if c.fairy_png.is_empty() {
+        overlay::set_sprite(None, c.fairy_fps());
+        return Some("Elige tu PNG en Configuración › Hada. Mientras, se usa Navi.".into());
+    }
+    match sprite::load(&c.fairy_png, overlay::fairy_px()) {
+        Ok(s) => {
+            overlay::set_sprite(Some(s), c.fairy_fps());
+            None
+        }
+        Err(e) => {
+            overlay::set_sprite(None, c.fairy_fps());
+            Some(format!("No se pudo cargar tu hada ({e}). Se usa Navi."))
+        }
+    }
+}
+
 /// Cierra un aviso o una vista previa (sin pasar por el motor).
 fn close_local() {
     overlay::hide();
     app(|a| a.local_until = None);
     set_answer_keys(false);
+    // Si la vista previa cargó otra hada, volver a la guardada (sin releer si no cambió).
+    let saved = app(|a| {
+        let saved = (a.cfg.fairy, a.cfg.fairy_png.clone());
+        if a.fairy_loaded != saved {
+            a.fairy_loaded = saved.clone();
+            Some(a.cfg.clone())
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(cfg) = saved {
+        let _ = load_fairy(&cfg);
+    }
 }
 
 fn open_settings() {
@@ -574,11 +621,19 @@ fn on_command(cmd: usize, autostart_on: bool) {
 /// `quiet`: sin la notificación de "recargada" (al guardar desde la ventana de configuración).
 fn reload_config(quiet: bool) {
     let (cfg, mut warnings) = config::load();
+    let color = cfg.fairy.style().color;
+    let fairy_warning = load_fairy(&cfg);
+    let fairy_key = (cfg.fairy, cfg.fairy_png.clone());
     app(|a| {
         a.engine.t = cfg.timing();
         a.engine.texts = cfg.texts.clone();
         a.cfg = cfg;
+        a.tray.set_color(color);
+        a.fairy_loaded = fairy_key;
     });
+    if let Some(w) = fairy_warning {
+        warnings.push(w);
+    }
     warnings.extend(register_pause_hotkey());
     if overlay::is_visible() {
         set_answer_keys(false);
@@ -663,7 +718,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 settings::SET_SAVED => reload_config(true),
                 settings::SET_PREVIEW if lp != 0 => {
                     let c = *Box::from_raw(lp as *mut Config);
-                    preview(&c);
+                    let warning = load_fairy(&c);
+                    // Recordar lo cargado (aunque falle) para poder volver a la hada guardada al cerrar.
+                    app(|a| a.fairy_loaded = (c.fairy, c.fairy_png.clone()));
+                    match warning {
+                        Some(w) => notice("Revisa tu hada", &w),
+                        None => preview(&c),
+                    }
                 }
                 _ => {}
             }

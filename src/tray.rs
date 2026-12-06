@@ -17,10 +17,10 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, active: (u8, u8, u8)) -> Self {
         let tints = [Tint::Active, Tint::Alarm, Tint::Paused, Tint::Quiet, Tint::Break];
         let size = icon_size();
-        let icons = tints.iter().map(|&t| (t, make_icon(t, size))).collect();
+        let icons = tints.iter().map(|&t| (t, make_icon(t.rgb_with(active), size))).collect();
         let t = Tray { hwnd, icons, tint: Tint::Active, tip: "Navi".into() };
         t.add();
         t
@@ -64,6 +64,22 @@ impl Tray {
         d.hIcon = self.icon(tint);
         fill(&mut d.szTip, tip);
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+    }
+
+    /// Reemplaza el ícono activo con el color del hada elegida.
+    pub fn set_color(&mut self, active: (u8, u8, u8)) {
+        if let Some(i) = self.icons.iter().position(|(t, _)| *t == Tint::Active) {
+            let old = core::mem::replace(&mut self.icons[i].1, make_icon(active, icon_size()));
+            unsafe { DestroyIcon(old) };
+        }
+        // Si el ícono visible es el activo, hay que volver a entregarlo a la bandeja.
+        if self.tint == Tint::Active {
+            let mut d = self.base();
+            d.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            d.hIcon = self.icon(Tint::Active);
+            fill(&mut d.szTip, &self.tip);
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+        }
     }
 
 }
