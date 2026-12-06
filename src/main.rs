@@ -177,11 +177,8 @@ fn show_prompt(kind: PromptKind, title: &str, body: &str) {
         return;
     };
     let labels: Vec<&str> = options(kind).iter().map(|(_, l)| *l).collect();
-    let tint = match kind {
-        PromptKind::Idle => Tint::Alarm,
-        PromptKind::CheckIn => Tint::Active,
-        PromptKind::BreakOver => Tint::Break,
-    };
+    // Todos los globos con el mismo estilo tranquilo del check-in (sin naranja de alarma).
+    let tint = Tint::Active;
     overlay::show(overlay::Content { title, body, options: &labels, hint: &hint, tint, guard_ms: guard, position });
     set_answer_keys(true);
 }
