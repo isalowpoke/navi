@@ -19,7 +19,26 @@ Se hace **una fase por vez**: al final de cada una compilo, pruebo, hago commit 
 
 ---
 
-## Fase 1 · Sin notificaciones de Windows + arranque + bienvenida
+## Cómo trabajamos: opencode escribe, Claude dirige
+Desde la Fase 2, el código lo escribe **opencode** y Claude le da las especificaciones, revisa y hace commit.
+
+opencode (v2.4+) usa un servicio compartido en segundo plano: la ventana de opencode que tienes abierta y `opencode run` se conectan al mismo servidor. Por eso cada instrucción que mando aparece en tu sesión y la ves en vivo.
+
+1. **Enlazar la sesión:** abres `opencode` en `C:\dev\vibe\navi` y escribes algo para que se cree la sesión. Claude toma su ID con `opencode session list --format json`.
+2. **Instruir:** un paso por mensaje, con `opencode run --session <id> "<especificación>"`. Cada especificación dice qué archivos y funciones tocar, con qué firmas y cómo debe comportarse. Además repite siempre estas reglas:
+   - solo `windows-sys`, sin crates nuevos;
+   - seguir el estilo del código existente;
+   - no cambiar los tiempos de prueba de tu `config.toml`;
+   - **no hacer commit ni push**;
+   - no usar audio ni assets de Nintendo.
+3. **Permisos:** las escrituras las apruebas tú en la ventana de opencode. Si prefieres que no te pregunte, Claude usa `--auto`.
+4. **Revisar:** después de cada paso, Claude lee el `git diff` y corre `cargo build --release` y `cargo test`. Si algo falla o no sigue la especificación, le manda la corrección en la misma sesión.
+5. **Cerrar la fase:** Claude verifica en vivo (arranca Navi y toma capturas con PrintWindow), hace commit en `develop`, hace push y espera tu visto bueno.
+
+---
+
+## Fase 1 · Sin notificaciones de Windows + arranque + bienvenida ✅
+*Hecha por Claude antes de usar opencode (commit `ca5d70e`). Queda pendiente probar en vivo Win+L y la alarma.*
 
 ### 1a. Quitar las notificaciones de Windows
 Hoy salen notificaciones (toasts) en estos casos:
@@ -103,6 +122,13 @@ Cambios:
 - Texto breve de ayuda en la misma pestaña (también va en el README):
   > *Para usar tu propia hada: haz un PNG con fondo transparente y pon los cuadros de la animación uno al lado del otro, todos cuadrados (por ejemplo, 8 cuadros de 128×128 → imagen de 1024×128). Elígelo aquí y ajusta los cuadros por segundo. Un PNG de un solo cuadro sirve como imagen fija.*
 
+**Mensajes a opencode (uno por paso):**
+1. `src/fairy.rs`: `Fairy`, `Style` y la tabla de estilos. En config: `fairy`, `fairy_png` y `fairy_fps` (parse, `render` y tests).
+2. `overlay.rs`: `draw_fairy` con `Style`, el borde y la selección del globo con el color del hada, y `Content.fairy`. En `main.rs`, pasar el hada de la config.
+3. `win::make_icon` y `tray.rs`: ícono de la bandeja con el color del hada.
+4. Carga del PNG con WIC (feature `Win32_Graphics_Imaging`, vtables manuales como en `audio.rs`), escalado bilineal, cuadros por `fairy_fps` y, si falla, volver a Navi con un aviso.
+5. `settings.rs`: pestaña "Hada" (tarjetas, Elegir…/Quitar, FPS, Vista previa, texto de ayuda) y README.
+
 **Verificación fase 2:**
 - Capturas del globo con cada hada, con PrintWindow.
 - Probar un PNG en tira generado en `scratchpad`.
@@ -125,6 +151,11 @@ Cambios:
 - Cuando el usuario diga que sus textos están listos, se leen de su `config.toml` y se copian a la tabla `texts!` de `engine.rs`. Desde entonces "Restablecer" y las instalaciones nuevas usan sus textos.
 - Se actualiza el test de ida y vuelta.
 - Mientras tanto, lo que escriba en la pestaña Mensajes/Botones ya es lo que Navi usa.
+
+**Mensajes a opencode (uno por paso):**
+1. `sound.rs`: presets originales "Taya" y "Tael", sintetizados por código. Se describe la forma del sonido (notas, duración, envolvente), no se pide imitar ningún juego.
+2. Config y `settings.rs`: opción "Sonido del hada" como default, resuelta según `fairy`.
+3. Solo cuando tú lo digas: copiar tus textos de `config.toml` a `texts!` en `engine.rs` y actualizar el test de ida y vuelta. Claude le pasa a opencode los textos exactos.
 
 **Verificación fase 3:**
 - ▶ Probar cada sonido.
