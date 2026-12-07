@@ -242,6 +242,18 @@ impl Engine {
         };
     }
 
+    /// Aplica una configuración nueva; un intervalo nuevo empieza a contar desde cero.
+    pub fn set_timing(&mut self, t: Timing) {
+        let old = core::mem::replace(&mut self.t, t);
+        // Solo los cambios de check-in reinician; el resto conserva el progreso.
+        let changed = self.t.checkin_every_ms != old.checkin_every_ms
+            || self.t.checkin_jitter_ms != old.checkin_jitter_ms
+            || (!old.checkins && self.t.checkins);
+        if changed {
+            self.reset_checkin();
+        }
+    }
+
     /// Minutos de foco activo acumulados desde el último check-in.
     pub fn active_min(&self) -> u64 {
         self.active_ms / 60_000
@@ -585,6 +597,48 @@ mod tests {
         // Siempre activo (idle 0).
         let acts = run(&mut e, 0, 31 * 60_000, |_| Signals { idle_ms: 0, suppressed: false });
         assert!(acts.iter().any(|a| matches!(a, Action::ShowPrompt { kind: PromptKind::CheckIn, .. })));
+    }
+
+    #[test]
+    fn new_checkin_interval_starts_from_zero() {
+        let mut e = Engine::new(t(), 1);
+        let mut short = t();
+        short.checkin_every_ms = 10 * 60_000;
+        e.set_timing(short);
+        let acts = run(&mut e, 0, 5 * 60_000, |_| Signals { idle_ms: 0, suppressed: false });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ShowPrompt { kind: PromptKind::CheckIn, .. })));
+        e.set_timing(t());
+        assert_eq!(e.next_checkin_in_min(), 30);
+        // Diez minutos más no alcanzan el intervalo nuevo.
+        let acts = run(&mut e, 5 * 60_000 + 1_000, 15 * 60_000, |_| Signals { idle_ms: 0, suppressed: false });
+        assert!(!acts.iter().any(|a| matches!(a, Action::ShowPrompt { kind: PromptKind::CheckIn, .. })));
+        // A los 30 minutos desde el cambio, sí.
+        let acts = run(&mut e, 15 * 60_000 + 1_000, 35 * 60_000, |_| Signals { idle_ms: 0, suppressed: false });
+        assert!(acts.iter().any(|a| matches!(a, Action::ShowPrompt { kind: PromptKind::CheckIn, .. })));
+    }
+
+    #[test]
+    fn other_timing_changes_keep_checkin_progress() {
+        let mut e = Engine::new(t(), 1);
+        run(&mut e, 0, 5 * 60_000, |_| Signals { idle_ms: 0, suppressed: false });
+        let before = e.next_checkin_in_min();
+        let mut other = t();
+        other.idle_threshold_ms = 7 * 60_000;
+        e.set_timing(other);
+        assert_eq!(e.next_checkin_in_min(), before);
+        assert_eq!(e.active_min(), 5);
+    }
+
+    #[test]
+    fn enabling_checkins_restarts_the_count() {
+        let mut e = Engine::new(t(), 1);
+        let mut off = t();
+        off.checkins = false;
+        e.set_timing(off);
+        run(&mut e, 0, 20 * 60_000, |_| Signals { idle_ms: 0, suppressed: false });
+        e.set_timing(t());
+        assert_eq!(e.next_checkin_in_min(), 30);
+        assert_eq!(e.active_min(), 0);
     }
 
     #[test]

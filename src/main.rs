@@ -625,7 +625,7 @@ fn reload_config(quiet: bool) {
     let fairy_warning = load_fairy(&cfg);
     let fairy_key = (cfg.fairy, cfg.fairy_png.clone());
     app(|a| {
-        a.engine.t = cfg.timing();
+        a.engine.set_timing(cfg.timing());
         a.engine.texts = cfg.texts.clone();
         a.cfg = cfg;
         a.tray.set_color(color);
@@ -646,6 +646,7 @@ fn reload_config(quiet: bool) {
     } else {
         info("Configuración recargada", "Listo.");
     }
+    refresh_tray();
 }
 
 // ───────────── Ventana principal (oculta) ─────────────
