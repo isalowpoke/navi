@@ -6,7 +6,9 @@
 //! - Clics → PostMessage(`WM_OVERLAY`) a la ventana principal, para evitar reentradas.
 
 use crate::config::Position;
+use crate::fairy::{Fairy, Style};
 use crate::signals::now_ms;
+use crate::sprite::Sprite;
 use crate::win::{wide, Tint};
 use core::ptr::null_mut;
 use std::cell::RefCell;
@@ -20,6 +22,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// wParam de WM_OVERLAY.
 pub const OV_ANSWER: usize = 1;
 pub const OV_DISMISS: usize = 2;
+/// Clic en ⋯: abrir la configuración.
+pub const OV_SETTINGS: usize = 3;
 
 const ANIM_TIMER: usize = 1;
 const FRAME_MS: u32 = 40;
@@ -32,6 +36,8 @@ const H: i32 = 176;
 const FAIRY_X: f32 = 62.0;
 const FAIRY_Y: f32 = 78.0;
 const BUBBLE: (f32, f32, f32, f32) = (132.0, 16.0, W as f32 - 14.0, H as f32 - 14.0);
+/// Borde inferior del globo en modo aviso (sin botones): más bajo.
+const NOTICE_BOTTOM: f32 = 124.0;
 
 type Rgb = (u8, u8, u8);
 const BUBBLE_BG: Rgb = (20, 23, 34);
@@ -149,8 +155,13 @@ struct Ov {
     selected: Option<usize>,
     hover: Option<usize>,
     close_hover: bool,
+    menu_hover: bool,
     tracking: bool,
     tint: Tint,
+    style: Style,
+    fairy: Fairy,
+    sprite: Option<Sprite>,
+    fps: f32,
 
     pos: POINT,
     shown_at: u64,
@@ -235,8 +246,12 @@ pub fn create(hinst: HINSTANCE, main: HWND, sc: f32) {
             base: vec![0; (w * h) as usize],
             dirty: true,
             title: String::new(), body: String::new(), hint: String::new(),
-            options: Vec::new(), selected: None, hover: None, close_hover: false, tracking: false,
+            options: Vec::new(), selected: None, hover: None, close_hover: false, menu_hover: false, tracking: false,
             tint: Tint::Active,
+            style: Fairy::Navi.style(),
+            fairy: Fairy::Navi,
+            sprite: None,
+            fps: 0.0,
             pos: POINT { x: 0, y: 0 },
             shown_at: 0, guard_ms: 800, visible: false, hiding_at: None, phase: 0.0,
             engaged: false, prev_fg: null_mut(),
@@ -255,6 +270,7 @@ pub struct Content<'a> {
     pub options: &'a [&'a str],
     pub hint: &'a str,
     pub tint: Tint,
+    pub fairy: Fairy,
     pub guard_ms: u64,
     pub position: Position,
 }
@@ -266,6 +282,10 @@ pub fn show(c: Content) {
         o.hint = c.hint.to_string();
         o.options = c.options.iter().map(|t| t.to_string()).collect();
         o.tint = c.tint;
+        o.fairy = c.fairy;
+        let style = c.fairy.style();
+        o.dirty |= o.style != style;
+        o.style = style;
         o.guard_ms = c.guard_ms;
         o.dirty = true;
         o.hiding_at = None;
@@ -294,6 +314,19 @@ pub fn show(c: Content) {
             SetTimer(hwnd, ANIM_TIMER, FRAME_MS, None);
         }
     }
+}
+
+/// PNG de la hada propia (None = dibujo procedural) y sus cuadros por segundo.
+pub fn set_sprite(sprite: Option<Sprite>, fps: f32) {
+    with(|o| {
+        o.sprite = sprite;
+        o.fps = fps;
+    });
+}
+
+/// Lado en píxeles del PNG de la hada, según el DPI de la ventana.
+pub fn fairy_px() -> i32 {
+    with(|o| (84.0 * o.sc).round() as i32).unwrap_or(84)
 }
 
 /// Oculta con un fundido corto (y devuelve el foco si estabas dentro del globo).
@@ -385,6 +418,11 @@ pub fn is_visible() -> bool {
     with(|o| o.visible).unwrap_or(false)
 }
 
+/// ¿El globo visible tiene botones? (false = aviso)
+pub fn has_options() -> bool {
+    with(|o| o.visible && !o.options.is_empty()).unwrap_or(false)
+}
+
 /// ¿Ya pasó la guardia anti-impulso?
 pub fn armed() -> bool {
     with(|o| o.visible && now_ms().saturating_sub(o.shown_at) >= o.guard_ms).unwrap_or(false)
@@ -439,6 +477,17 @@ fn close_rect(sc: f32) -> (f32, f32, f32, f32) {
     (s(BUBBLE.2 - 34.0, sc), s(BUBBLE.1 + 8.0, sc), s(BUBBLE.2 - 10.0, sc), s(BUBBLE.1 + 32.0, sc))
 }
 
+/// Botón ⋯ (configuración), a la izquierda de ✕.
+fn menu_rect(sc: f32) -> (f32, f32, f32, f32) {
+    (s(BUBBLE.2 - 62.0, sc), s(BUBBLE.1 + 8.0, sc), s(BUBBLE.2 - 38.0, sc), s(BUBBLE.1 + 32.0, sc))
+}
+
+/// Globo completo (en píxeles); más bajo si es un aviso sin botones.
+fn bubble_rect(n_options: usize, sc: f32) -> (f32, f32, f32, f32) {
+    let bottom = if n_options == 0 { NOTICE_BOTTOM } else { BUBBLE.3 };
+    (s(BUBBLE.0, sc), s(BUBBLE.1, sc), s(BUBBLE.2, sc), s(bottom, sc))
+}
+
 fn inside(r: (f32, f32, f32, f32), x: i32, y: i32) -> bool {
     let (x, y) = (x as f32, y as f32);
     x >= r.0 && x < r.2 && y >= r.1 && y < r.3
@@ -479,10 +528,10 @@ unsafe fn render_base(o: &mut Ov) {
     let mut base = core::mem::take(&mut o.base);
     base.fill(0);
     // Color del estado, desaturado para que el globo se vea tranquilo.
-    let tint = mix(o.tint.rgb(), (150, 160, 185), 0.35);
+    let tint = mix(o.tint.rgb_with(o.style.color), (150, 160, 185), 0.35);
     {
         let mut cv = Canvas { w: o.w, h: o.h, px: &mut base };
-        let (bx0, by0, bx1, by1) = (s(BUBBLE.0, sc), s(BUBBLE.1, sc), s(BUBBLE.2, sc), s(BUBBLE.3, sc));
+        let (bx0, by0, bx1, by1) = bubble_rect(o.options.len(), sc);
         // Sombra suave + borde con el color del estado + fondo.
         cv.round_rect(bx0 - 2.0, by0, bx1 + 2.0, by1 + s(5.0, sc), s(22.0, sc), (0, 0, 0), 0.25);
         let (bw, ba) = if o.engaged { (2.0, 0.7) } else { (1.2, 0.35) };
@@ -496,6 +545,16 @@ unsafe fn render_base(o: &mut Ov) {
         if o.close_hover {
             cv.round_rect(cr.0, cr.1, cr.2, cr.3, s(8.0, sc), WHITE, 0.12);
         }
+        // ⋯ dibujado como tres puntitos (más nítido que un glifo).
+        let mr = menu_rect(sc);
+        if o.menu_hover {
+            cv.round_rect(mr.0, mr.1, mr.2, mr.3, s(8.0, sc), WHITE, 0.12);
+        }
+        let (mx, my) = ((mr.0 + mr.2) / 2.0, (mr.1 + mr.3) / 2.0 + s(1.0, sc));
+        let dot = if o.menu_hover { WHITE } else { MUTED };
+        for k in [-1.0f32, 0.0, 1.0] {
+            cv.ellipse(mx + k * s(5.5, sc), my, s(1.9, sc), s(1.9, sc), dot, 0.95);
+        }
         for (i, r) in button_rects(o.options.len(), sc).iter().enumerate() {
             if o.selected == Some(i) {
                 // Selección suave: contorno fino del color del estado + relleno translúcido.
@@ -508,7 +567,7 @@ unsafe fn render_base(o: &mut Ov) {
             }
         }
     }
-    let (tx, tr) = (BUBBLE.0 + 22.0, BUBBLE.2 - 40.0);
+    let (tx, tr) = (BUBBLE.0 + 22.0, BUBBLE.2 - 68.0);
     text(o, &mut base, &o.title, (s(tx, sc), s(26.0, sc), s(tr, sc), s(52.0, sc)), o.f_title, WHITE, DT_SINGLELINE | DT_END_ELLIPSIS);
     text(o, &mut base, &o.body, (s(tx, sc), s(54.0, sc), s(BUBBLE.2 - 20.0, sc), s(92.0, sc)), o.f_body, MUTED, DT_WORDBREAK | DT_END_ELLIPSIS);
     text(o, &mut base, "✕", close_rect(sc), o.f_btn, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -521,22 +580,35 @@ unsafe fn render_base(o: &mut Ov) {
     } else {
         (o.hint.as_str(), MUTED)
     };
-    text(o, &mut base, hint, (s(tx, sc), s(134.0, sc), s(BUBBLE.2 - 20.0, sc), s(154.0, sc)), o.f_hint, hint_c, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let notice = o.options.is_empty();
+    let (hint, hint_c) = if notice { (o.hint.as_str(), MUTED) } else { (hint, hint_c) };
+    let hy = if notice { NOTICE_BOTTOM - 28.0 } else { 134.0 };
+    text(o, &mut base, hint, (s(tx, sc), s(hy, sc), s(BUBBLE.2 - 20.0, sc), s(hy + 20.0, sc)), o.f_hint, hint_c, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     o.base = base;
     o.dirty = false;
 }
 
 fn draw_fairy(cv: &mut Canvas, o: &Ov) {
+    // Hada propia con PNG: se pinta el cuadro en vez del hada procedural.
+    if o.fairy == Fairy::Custom {
+        if let Some(sp) = &o.sprite {
+            draw_sprite(cv, o, sp);
+            return;
+        }
+    }
     let sc = o.sc;
     let p = o.phase;
-    let tint = mix(o.tint.rgb(), (150, 160, 185), 0.25);
-    let cx = s(FAIRY_X + (p * 0.45).sin() * 4.0, sc);
-    let cy = s(FAIRY_Y + p.sin() * 5.0, sc);
+    let st = o.style;
+    // Activa se ve más viva; los demás estados quedan más apagados.
+    let k = if o.tint == Tint::Active { 0.10 } else { 0.25 };
+    let tint = mix(o.tint.rgb_with(st.color), (150, 160, 185), k);
+    let cx = s(FAIRY_X + (p * 0.45).sin() * 4.0 * st.bob + st.jitter * ((p * 5.3).sin() * 1.6 + (p * 8.9).sin() * 0.9), sc);
+    let cy = s(FAIRY_Y + p.sin() * 5.0 * st.bob + st.jitter * (p * 6.1).cos() * 1.4, sc);
     let pulse = 1.0 + 0.07 * (p * 1.7).sin();
-    cv.glow(cx, cy, s(48.0, sc) * pulse, tint, 0.38);
+    cv.glow(cx, cy, s(48.0, sc) * st.halo * pulse, tint, st.halo_alpha);
     cv.glow(cx, cy, s(22.0, sc), mix(tint, WHITE, 0.4), 0.45);
     // Alas que aletean (el ancho oscila).
-    let flap = 0.55 + 0.45 * (p * 7.0).sin().abs();
+    let flap = 0.55 + 0.45 * (p * 7.0 * st.flap).sin().abs();
     let wing = (205, 215, 232);
     cv.ellipse(cx - s(15.0, sc), cy - s(11.0, sc), s(14.0, sc) * flap, s(9.0, sc), wing, 0.4);
     cv.ellipse(cx + s(15.0, sc), cy - s(11.0, sc), s(14.0, sc) * flap, s(9.0, sc), wing, 0.4);
@@ -546,11 +618,42 @@ fn draw_fairy(cv: &mut Canvas, o: &Ov) {
     cv.ellipse(cx, cy, s(10.0, sc), s(10.0, sc), mix(tint, WHITE, 0.3), 0.95);
     cv.ellipse(cx, cy, s(5.0, sc), s(5.0, sc), mix(tint, WHITE, 0.75), 1.0);
     // Destellos orbitando.
-    for k in 0..3 {
+    for k in 0..st.sparks {
         let ang = p * (0.9 + k as f32 * 0.35) + k as f32 * 2.1;
         let r = s(30.0 + k as f32 * 6.0, sc);
         let tw = 0.5 + 0.5 * (p * 3.0 + k as f32).sin();
         cv.ellipse(cx + ang.cos() * r, cy + ang.sin() * r * 0.6, s(1.8, sc), s(1.8, sc), WHITE, 0.4 + 0.5 * tw);
+    }
+}
+
+/// Pinta el cuadro actual del PNG centrado en el hada, con su flotación.
+fn draw_sprite(cv: &mut Canvas, o: &Ov, sp: &Sprite) {
+    let n = sp.frames.len();
+    if n == 0 {
+        return;
+    }
+    let sc = o.sc;
+    let p = o.phase;
+    let st = o.style;
+    let cx = s(FAIRY_X + (p * 0.45).sin() * 4.0 * st.bob + st.jitter * ((p * 5.3).sin() * 1.6 + (p * 8.9).sin() * 0.9), sc);
+    let cy = s(FAIRY_Y + p.sin() * 5.0 * st.bob + st.jitter * (p * 6.1).cos() * 1.4, sc);
+    let idx = ((now_ms() as f64 / 1000.0 * o.fps as f64) as usize) % n;
+    let frame = &sp.frames[idx];
+    let half = sp.size as f32 / 2.0;
+    let (x0, y0) = ((cx - half).round() as i32, (cy - half).round() as i32);
+    for y in 0..sp.size {
+        for x in 0..sp.size {
+            let px = frame[(y * sp.size + x) as usize];
+            let a = px >> 24;
+            if a == 0 {
+                continue;
+            }
+            // Premultiplicado → color normal; el alfa va aparte.
+            let r = (((px >> 16) & 0xFF) * 255 / a) as u8;
+            let g = (((px >> 8) & 0xFF) * 255 / a) as u8;
+            let b = ((px & 0xFF) * 255 / a) as u8;
+            cv.blend(x0 + x, y0 + y, (r, g, b), a as f32 / 255.0);
+        }
     }
 }
 
@@ -656,6 +759,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| {
                 let hv = button_rects(o.options.len(), o.sc).iter().position(|r| inside(*r, x, y));
                 let ch = inside(close_rect(o.sc), x, y);
+                let mh = inside(menu_rect(o.sc), x, y);
                 if !o.tracking {
                     let mut t = TRACKMOUSEEVENT {
                         cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -666,9 +770,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TrackMouseEvent(&mut t);
                     o.tracking = true;
                 }
-                if hv != o.hover || ch != o.close_hover {
+                if hv != o.hover || ch != o.close_hover || mh != o.menu_hover {
                     o.hover = hv;
                     o.close_hover = ch;
+                    o.menu_hover = mh;
                     o.dirty = true;
                 }
             });
@@ -678,6 +783,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with(|o| {
                 o.hover = None;
                 o.close_hover = false;
+                o.menu_hover = false;
                 o.tracking = false;
                 o.dirty = true;
             });
@@ -691,6 +797,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     None
                 } else if inside(close_rect(o.sc), x, y) {
                     Some((OV_DISMISS, 0usize, o.main))
+                } else if inside(menu_rect(o.sc), x, y) {
+                    Some((OV_SETTINGS, 0usize, o.main))
+                } else if o.options.is_empty() {
+                    // Aviso sin botones: un clic en cualquier parte del globo lo cierra.
+                    inside(bubble_rect(0, o.sc), x, y).then_some((OV_DISMISS, 0usize, o.main))
                 } else {
                     button_rects(o.options.len(), o.sc)
                         .iter()
@@ -699,9 +810,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             })
             .flatten();
-            // El clic en ✕ siempre funciona; las respuestas respetan la guardia anti-impulso.
+            // ✕ y ⋯ siempre funcionan; las respuestas respetan la guardia anti-impulso.
             if let Some((code, idx, main)) = hit {
-                if code == OV_DISMISS || armed_now {
+                if code != OV_ANSWER || armed_now {
                     PostMessageW(main, WM_OVERLAY, code, idx as LPARAM);
                 }
             }

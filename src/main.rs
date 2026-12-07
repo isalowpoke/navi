@@ -7,22 +7,27 @@ mod audio;
 mod autostart;
 mod config;
 mod engine;
+mod fairy;
 mod overlay;
+mod settings;
 mod signals;
 mod sound;
+mod sprite;
 mod stats;
 mod tray;
 mod win;
 
 use config::Config;
 use core::ptr::null_mut;
-use engine::{options, Action, Engine, Mode, PromptKind};
+use engine::{fill, options, Action, Engine, Mode, PromptKind};
+use fairy::Fairy;
 use signals::{now_ms, Sampler, Why};
 use std::cell::RefCell;
 use tray::{Tray, WM_TRAY};
 use win::{parse_hotkey, parse_key, parse_mods, wide, Tint};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -32,6 +37,8 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TICK_TIMER: usize = 1;
+/// Otra copia de navi.exe pide abrir la configuración (abrir Navi de nuevo = abrir su configuración).
+const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
 
 // Hotkeys.
 const HK_PAUSE: i32 = 1;
@@ -53,6 +60,7 @@ const CMD_BREAK: usize = 131;
 const CMD_OPEN_CONFIG: usize = 140;
 const CMD_RELOAD: usize = 141;
 const CMD_OPEN_STATS: usize = 142;
+const CMD_SETTINGS: usize = 143;
 const CMD_AUTOSTART: usize = 150;
 const CMD_EXIT: usize = 199;
 
@@ -65,9 +73,18 @@ struct App {
     sampler: Sampler,
     tray: Tray,
     prompt: Option<PromptKind>,
+    /// Globo "local" (aviso o vista previa) visible hasta este instante: responderlo solo lo cierra.
+    local_until: Option<u64>,
     answer_keys: bool,
     today: stats::Today,
     taskbar_created: u32,
+    /// Sesión bloqueada (Win+L): el motor se congela; al desbloquear, saludo.
+    locked: bool,
+    last_welcome: Option<u64>,
+    /// Saludar en el próximo tick (después de que el motor limpie lo que quedó del bloqueo).
+    welcome_pending: bool,
+    /// (hada, PNG) que el overlay tiene cargado ahora mismo; evita releer el PNG al cerrar avisos.
+    fairy_loaded: (Fairy, String),
 }
 
 thread_local! {
@@ -87,6 +104,11 @@ fn main() {
         let mutex_name = wide("Local\\NaviFocusCompanion");
         let _mutex = CreateMutexW(core::ptr::null(), 0, mutex_name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(wide("NaviMain").as_ptr(), core::ptr::null());
+            if !other.is_null() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(other, WM_OPEN_SETTINGS, 0, 0);
+            }
             return;
         }
 
@@ -101,37 +123,64 @@ fn main() {
         let scale = GetDpiForSystem() as f32 / 96.0;
         overlay::create(hinst, hwnd, scale);
 
-        let (cfg, warnings) = config::load();
+        let first_run = !config::path().exists();
+        let (cfg, mut warnings) = config::load();
         let seed = now_ms() ^ (std::process::id() as u64) << 20;
-        let tray = Tray::new(hwnd);
+        let tray = Tray::new(hwnd, cfg.fairy.style().color);
+        if let Some(w) = load_fairy(&cfg) {
+            warnings.push(w);
+        }
+        let fairy_loaded = (cfg.fairy, cfg.fairy_png.clone());
+        let mut engine = Engine::new(cfg.timing(), seed);
+        engine.texts = cfg.texts.clone();
         let state = App {
             hwnd,
-            engine: Engine::new(cfg.timing(), seed),
+            engine,
             cfg,
             sampler: Sampler::new(),
             tray,
             prompt: None,
+            local_until: None,
             answer_keys: false,
             today: stats::Today::default(),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            locked: false,
+            last_welcome: None,
+            welcome_pending: false,
+            fairy_loaded,
         };
         APP.with(|a| *a.borrow_mut() = Some(state));
 
-        register_pause_hotkey();
+        // Arrancar con Windows: activado de entrada la primera vez; después, mantener la copia al día.
+        if first_run {
+            autostart::set(true);
+        } else {
+            autostart::refresh();
+        }
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+        warnings.extend(register_pause_hotkey());
         stats::log("inicio", "");
         if !warnings.is_empty() {
-            toast("Revisa config.toml", &warnings.join("\n"));
+            notice("Revisa la configuración", &warnings.join(" · "));
         } else {
-            toast("Navi está aquí", "Te aviso si te quedas absorto. Clic derecho en el ícono para opciones.");
+            // Arrancar con Windows = acabas de entrar al sistema.
+            welcome();
         }
 
         SetTimer(hwnd, TICK_TIMER, 1000, None);
 
         let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Tab / Enter / Esc en la ventana de configuración.
+            let sh = settings::hwnd();
+            if !sh.is_null() && IsDialogMessageW(sh, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        WTSUnRegisterSessionNotification(hwnd);
         stats::log("salida", "");
         APP.with(|a| a.borrow_mut().take()); // quita el ícono de la bandeja (Drop)
     }
@@ -145,19 +194,18 @@ fn apply(actions: Vec<Action>) {
             Action::ShowPrompt { kind, title, body } => show_prompt(kind, &title, &body),
             Action::HidePrompt => {
                 overlay::hide();
-                app(|a| a.prompt = None);
+                app(|a| {
+                    a.prompt = None;
+                    a.local_until = None;
+                });
                 set_answer_keys(false);
             }
             Action::Sound => {
-                if let Some((on, file)) = app(|a| (a.cfg.sound, a.cfg.sound_file.clone())) {
-                    if on {
-                        // Que el medidor de audio no tome la campanita como "video sonando".
-                        app(|a| a.sampler.own_sound_played());
-                        sound::play(&file);
-                    }
+                if let Some(c) = app(|a| a.cfg.clone()) {
+                    play_sound(&c);
                 }
             }
-            Action::Toast { title, body } => toast(&title, &body),
+            Action::Notice { title, body } => notice(&title, &body),
             Action::Log { event, detail } => {
                 stats::log(event, &detail);
                 app(|a| a.today.record(event, &detail));
@@ -167,31 +215,156 @@ fn apply(actions: Vec<Action>) {
     refresh_tray();
 }
 
+fn play_sound(c: &Config) {
+    if c.sound {
+        // Que el medidor de audio no tome la campanita como "video sonando".
+        app(|a| a.sampler.own_sound_played());
+        sound::play(c.effective_preset(), c.sound_volume, &c.sound_file);
+    }
+}
+
+fn labels_for(kind: PromptKind, c: &Config) -> Vec<String> {
+    options(kind).iter().map(|a| c.texts.label(*a, c.break_minutes())).collect()
+}
+
 fn show_prompt(kind: PromptKind, title: &str, body: &str) {
-    let Some((guard, position, hint)) = app(|a| {
+    let Some((guard, position, hint, labels, fairy)) = app(|a| {
         a.prompt = Some(kind);
+        a.local_until = None;
         let c = &a.cfg;
         let hint = format!("{} + flecha para responder con el teclado", c.key_modifiers);
-        (c.answer_guard_ms, c.overlay_position, hint)
+        (c.answer_guard_ms, c.overlay_position, hint, labels_for(kind, c), c.fairy)
     }) else {
         return;
     };
-    let labels: Vec<&str> = options(kind).iter().map(|(_, l)| *l).collect();
-    let tint = match kind {
-        PromptKind::Idle => Tint::Alarm,
-        PromptKind::CheckIn => Tint::Active,
-        PromptKind::BreakOver => Tint::Break,
-    };
-    overlay::show(overlay::Content { title, body, options: &labels, hint: &hint, tint, guard_ms: guard, position });
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    // Todos los globos con el mismo estilo tranquilo del check-in (sin naranja de alarma).
+    let tint = Tint::Active;
+    overlay::show(overlay::Content { title, body, options: &labels, hint: &hint, tint, fairy, guard_ms: guard, position });
     set_answer_keys(true);
 }
 
-fn toast(title: &str, body: &str) {
+/// Aviso en el globo (sin botones). Se cierra solo, con un clic o con mod + flecha.
+fn notice(title: &str, body: &str) {
+    let now = now_ms();
+    let Some((position, hint, fairy)) = app(|a| {
+        a.prompt = None;
+        a.local_until = Some(now + a.cfg.notice_ms());
+        let hint = format!("Clic o {} + flecha para cerrar", a.cfg.key_modifiers);
+        (a.cfg.overlay_position, hint, a.cfg.fairy)
+    }) else {
+        return;
+    };
+    overlay::show(overlay::Content { title, body, options: &[], hint: &hint, tint: Tint::Active, fairy, guard_ms: 0, position });
+    set_answer_keys(true);
+}
+
+/// Vista previa desde la configuración: un check-in de ejemplo con los valores aún sin guardar.
+fn preview(c: &Config) {
+    let vars = [("min", 25), ("n", 1), ("max", c.alarm_max_repeats as u64)];
+    let title = fill(&c.texts.checkin_title, &vars);
+    let body = fill(&c.texts.checkin_body, &vars);
+    let labels = labels_for(PromptKind::CheckIn, c);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let hint = format!("Vista previa · {} + flecha para probar el teclado", c.key_modifiers);
+    // Ocultar primero para que aparezca en la posición nueva.
+    overlay::hide();
+    set_answer_keys(false);
+    let now = now_ms();
     app(|a| {
-        if a.cfg.toast {
-            a.tray.toast(title, body);
-        }
+        a.prompt = None;
+        a.local_until = Some(now + c.notice_ms().max(10_000));
     });
+    overlay::show(overlay::Content {
+        title: &title,
+        body: &body,
+        options: &labels,
+        hint: &hint,
+        tint: Tint::Active,
+        fairy: c.fairy,
+        guard_ms: 0,
+        position: c.overlay_position,
+    });
+    set_answer_keys(true);
+    play_sound(c);
+}
+
+/// Carga el PNG del hada propia. Devuelve un aviso si no se pudo (se usa Navi mientras).
+fn load_fairy(c: &Config) -> Option<String> {
+    if c.fairy != Fairy::Custom {
+        overlay::set_sprite(None, c.fairy_fps());
+        return None;
+    }
+    if c.fairy_png.is_empty() {
+        overlay::set_sprite(None, c.fairy_fps());
+        return Some("Elige tu PNG en Configuración › Hada. Mientras, se usa Navi.".into());
+    }
+    match sprite::load(&c.fairy_png, overlay::fairy_px()) {
+        Ok(s) => {
+            overlay::set_sprite(Some(s), c.fairy_fps());
+            None
+        }
+        Err(e) => {
+            overlay::set_sprite(None, c.fairy_fps());
+            Some(format!("No se pudo cargar tu hada ({e}). Se usa Navi."))
+        }
+    }
+}
+
+/// Cierra un aviso o una vista previa (sin pasar por el motor).
+fn close_local() {
+    overlay::hide();
+    app(|a| a.local_until = None);
+    set_answer_keys(false);
+    // Si la vista previa cargó otra hada, volver a la guardada (sin releer si no cambió).
+    let saved = app(|a| {
+        let saved = (a.cfg.fairy, a.cfg.fairy_png.clone());
+        if a.fairy_loaded != saved {
+            a.fairy_loaded = saved.clone();
+            Some(a.cfg.clone())
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(cfg) = saved {
+        let _ = load_fairy(&cfg);
+    }
+}
+
+fn open_settings() {
+    let Some((hwnd, cfg)) = app(|a| (a.hwnd, a.cfg.clone())) else { return };
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let hinst = unsafe { GetModuleHandleW(core::ptr::null()) };
+    settings::open(hinst, hwnd, cfg, scale);
+}
+
+/// Aviso que no debe tapar una pregunta del motor: si hay un globo con botones, se omite.
+fn info(title: &str, body: &str) {
+    if !overlay::has_options() {
+        notice(title, body);
+    }
+}
+
+/// Saludo del hada al entrar al sistema (respeta el mínimo entre saludos).
+fn welcome() {
+    let now = now_ms();
+    let Some(Some(c)) = app(|a| {
+        let gap_ok = a.last_welcome.is_none_or(|t| now.saturating_sub(t) >= a.cfg.welcome_gap_ms());
+        if !a.cfg.welcome || !gap_ok || a.engine.is_paused() {
+            return None;
+        }
+        a.last_welcome = Some(now);
+        Some(a.cfg.clone())
+    }) else {
+        return;
+    };
+    if overlay::has_options() {
+        return;
+    }
+    stats::log("bienvenida", "");
+    notice(&c.texts.welcome_title, &c.texts.welcome_body);
+    play_sound(&c);
 }
 
 fn refresh_tray() {
@@ -219,14 +392,15 @@ fn refresh_tray() {
 
 // ───────────── Hotkeys ─────────────
 
-fn register_pause_hotkey() {
-    let Some((hwnd, spec)) = app(|a| (a.hwnd, a.cfg.hotkey_pause.clone())) else { return };
+/// Devuelve un aviso si el atajo no se pudo registrar.
+fn register_pause_hotkey() -> Option<String> {
+    let (hwnd, spec) = app(|a| (a.hwnd, a.cfg.hotkey_pause.clone()))?;
     unsafe { UnregisterHotKey(hwnd, HK_PAUSE) };
     match parse_hotkey(&spec) {
-        Some((m, vk)) if unsafe { RegisterHotKey(hwnd, HK_PAUSE, m, vk) } != 0 => {}
+        Some((m, vk)) if unsafe { RegisterHotKey(hwnd, HK_PAUSE, m, vk) } != 0 => None,
         _ => {
             stats::log("hotkey_error", &spec);
-            toast("Atajo no disponible", &format!("No se pudo registrar {spec}. Cámbialo en config.toml."));
+            Some(format!("el atajo {spec} no está disponible"))
         }
     }
 }
@@ -280,12 +454,16 @@ fn on_hotkey(id: i32) {
                 let paused = app(|a| (a.engine.is_paused(), a.cfg.hotkey_pause.clone()));
                 if let Some((p, hk)) = paused {
                     if p {
-                        toast("Navi en pausa", &format!("{HOTKEY_PAUSE_MIN} min. {hk} para reanudar."));
+                        notice("Navi en pausa", &format!("{HOTKEY_PAUSE_MIN} min. {hk} para reanudar."));
                     } else {
-                        toast("Navi reanudada", "¡A enfocarse!");
+                        notice("Navi reanudada", "¡A enfocarse!");
                     }
                 }
             }
+        }
+        // En un aviso (sin botones), mod + cualquier flecha lo cierra directo.
+        HK_LEFT | HK_RIGHT | HK_UP | HK_DOWN if overlay::is_visible() && !overlay::has_options() => {
+            close_local();
         }
         // Mod + flecha: entra al globo del hada (o, si ya estás dentro, mueve la selección).
         HK_LEFT => {
@@ -305,7 +483,7 @@ fn answer(idx: usize) {
     let now = now_ms();
     let acts = app(|a| {
         let kind = a.prompt?;
-        let (ans, _) = *options(kind).get(idx)?;
+        let ans = *options(kind).get(idx)?;
         Some(a.engine.answer(now, ans))
     })
     .flatten();
@@ -354,7 +532,8 @@ fn show_menu() {
         add(menu, MF_STRING, CMD_CHECKIN, "Check-in ahora");
         add(menu, MF_STRING, CMD_BREAK, "Tomar pausa corta");
         add(menu, MF_SEPARATOR, 0, "");
-        add(menu, MF_STRING, CMD_OPEN_CONFIG, "Abrir configuración");
+        add(menu, MF_STRING, CMD_SETTINGS, "Configuración…");
+        add(menu, MF_STRING, CMD_OPEN_CONFIG, "Abrir archivo de configuración");
         add(menu, MF_STRING, CMD_RELOAD, "Recargar configuración");
         add(menu, MF_STRING, CMD_OPEN_STATS, "Abrir registro (events.csv)");
         add(menu, MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED }, CMD_AUTOSTART, "Iniciar con Windows");
@@ -408,8 +587,12 @@ fn on_command(cmd: usize, autostart_on: bool) {
             tray::open(&config::path());
             None
         }
+        CMD_SETTINGS => {
+            open_settings();
+            None
+        }
         CMD_RELOAD => {
-            reload_config();
+            reload_config(false);
             None
         }
         CMD_OPEN_STATS => {
@@ -435,22 +618,35 @@ fn on_command(cmd: usize, autostart_on: bool) {
     refresh_tray();
 }
 
-fn reload_config() {
-    let (cfg, warnings) = config::load();
+/// `quiet`: sin la notificación de "recargada" (al guardar desde la ventana de configuración).
+fn reload_config(quiet: bool) {
+    let (cfg, mut warnings) = config::load();
+    let color = cfg.fairy.style().color;
+    let fairy_warning = load_fairy(&cfg);
+    let fairy_key = (cfg.fairy, cfg.fairy_png.clone());
     app(|a| {
-        a.engine.t = cfg.timing();
+        a.engine.set_timing(cfg.timing());
+        a.engine.texts = cfg.texts.clone();
         a.cfg = cfg;
+        a.tray.set_color(color);
+        a.fairy_loaded = fairy_key;
     });
-    register_pause_hotkey();
+    if let Some(w) = fairy_warning {
+        warnings.push(w);
+    }
+    warnings.extend(register_pause_hotkey());
     if overlay::is_visible() {
         set_answer_keys(false);
         set_answer_keys(true);
     }
-    if warnings.is_empty() {
-        toast("Configuración recargada", "Listo.");
+    if !warnings.is_empty() {
+        info("Revisa la configuración", &warnings.join(" · "));
+    } else if quiet {
+        info("Configuración guardada", "Navi ya usa tus cambios.");
     } else {
-        toast("Revisa config.toml", &warnings.join("\n"));
+        info("Configuración recargada", "Listo.");
     }
+    refresh_tray();
 }
 
 // ───────────── Ventana principal (oculta) ─────────────
@@ -458,12 +654,40 @@ fn reload_config() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER if wp == TICK_TIMER => {
+            // Avisos y vistas previas se cierran solos.
+            let now = now_ms();
+            if app(|a| a.local_until.is_some_and(|t| now >= t)).unwrap_or(false) {
+                close_local();
+            }
+            // Con la sesión bloqueada el motor no corre (nadie para avisarle). Al volver,
+            // el hueco se trata como una suspensión: sin "¡Volviste!", solo el saludo.
             let acts = app(|a| {
+                if a.locked {
+                    return Vec::new();
+                }
                 let sig = a.sampler.sample(&a.cfg);
                 a.engine.tick(now_ms(), sig)
             });
             if let Some(acts) = acts {
                 apply(acts);
+            }
+            if app(|a| core::mem::take(&mut a.welcome_pending)).unwrap_or(false) {
+                welcome();
+            }
+            0
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wp as u32 {
+                WTS_SESSION_LOCK => {
+                    app(|a| a.locked = true);
+                }
+                WTS_SESSION_UNLOCK | WTS_SESSION_LOGON => {
+                    app(|a| {
+                        a.locked = false;
+                        a.welcome_pending = true;
+                    });
+                }
+                _ => {}
             }
             0
         }
@@ -472,11 +696,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         overlay::WM_OVERLAY => {
+            let local = app(|a| a.local_until.is_some()).unwrap_or(false);
             match wp {
+                overlay::OV_SETTINGS => open_settings(),
+                overlay::OV_ANSWER | overlay::OV_DISMISS if local => close_local(),
                 overlay::OV_ANSWER => answer(lp as usize),
                 overlay::OV_DISMISS => {
                     if let Some(acts) = app(|a| a.engine.dismiss(now_ms())) {
                         apply(acts);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_OPEN_SETTINGS => {
+            open_settings();
+            0
+        }
+        settings::WM_SETTINGS => {
+            match wp {
+                settings::SET_SAVED => reload_config(true),
+                settings::SET_PREVIEW if lp != 0 => {
+                    let c = *Box::from_raw(lp as *mut Config);
+                    let warning = load_fairy(&c);
+                    // Recordar lo cargado (aunque falle) para poder volver a la hada guardada al cerrar.
+                    app(|a| a.fairy_loaded = (c.fairy, c.fairy_png.clone()));
+                    match warning {
+                        Some(w) => notice("Revisa tu hada", &w),
+                        None => preview(&c),
                     }
                 }
                 _ => {}

@@ -1,5 +1,5 @@
-//! Ícono de bandeja con Shell_NotifyIconW. Las notificaciones "balloon" se muestran como
-//! toasts nativos en Windows 10/11, así que no hace falta registrar un AUMID ni usar WinRT.
+//! Ícono de bandeja con Shell_NotifyIconW. Navi no usa notificaciones de Windows:
+//! todo lo que tiene que decir lo dice el hada en su globo.
 
 use crate::win::{fill, make_icon, wide, Tint};
 use windows_sys::Win32::Foundation::HWND;
@@ -12,17 +12,16 @@ const ID: u32 = 1;
 pub struct Tray {
     hwnd: HWND,
     icons: Vec<(Tint, HICON)>,
-    big: HICON,
     tint: Tint,
     tip: String,
 }
 
 impl Tray {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new(hwnd: HWND, active: (u8, u8, u8)) -> Self {
         let tints = [Tint::Active, Tint::Alarm, Tint::Paused, Tint::Quiet, Tint::Break];
         let size = icon_size();
-        let icons = tints.iter().map(|&t| (t, make_icon(t, size))).collect();
-        let t = Tray { hwnd, icons, big: make_icon(Tint::Active, 64), tint: Tint::Active, tip: "Navi".into() };
+        let icons = tints.iter().map(|&t| (t, make_icon(t.rgb_with(active), size))).collect();
+        let t = Tray { hwnd, icons, tint: Tint::Active, tip: "Navi".into() };
         t.add();
         t
     }
@@ -67,15 +66,22 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
     }
 
-    pub fn toast(&self, title: &str, body: &str) {
-        let mut d = self.base();
-        d.uFlags = NIF_INFO;
-        fill(&mut d.szInfoTitle, title);
-        fill(&mut d.szInfo, body);
-        d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
-        d.hBalloonIcon = self.big;
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+    /// Reemplaza el ícono activo con el color del hada elegida.
+    pub fn set_color(&mut self, active: (u8, u8, u8)) {
+        if let Some(i) = self.icons.iter().position(|(t, _)| *t == Tint::Active) {
+            let old = core::mem::replace(&mut self.icons[i].1, make_icon(active, icon_size()));
+            unsafe { DestroyIcon(old) };
+        }
+        // Si el ícono visible es el activo, hay que volver a entregarlo a la bandeja.
+        if self.tint == Tint::Active {
+            let mut d = self.base();
+            d.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            d.hIcon = self.icon(Tint::Active);
+            fill(&mut d.szTip, &self.tip);
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+        }
     }
+
 }
 
 impl Drop for Tray {
@@ -86,7 +92,6 @@ impl Drop for Tray {
             for (_, h) in &self.icons {
                 DestroyIcon(*h);
             }
-            DestroyIcon(self.big);
         }
     }
 }

@@ -30,7 +30,7 @@ pub enum Kind {
     Quiet,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rules {
     pub music_apps: Vec<String>,
     pub browser_apps: Vec<String>,
@@ -78,12 +78,12 @@ const E_MULTIMEDIA: i32 = 1;
 type Fn0 = unsafe extern "system" fn(*mut c_void) -> HRESULT;
 
 /// Llama al método `idx` de la vtable de `obj`.
-unsafe fn method<F: Copy>(obj: *mut c_void, idx: usize) -> F {
+pub(crate) unsafe fn method<F: Copy>(obj: *mut c_void, idx: usize) -> F {
     let vtbl = *(obj as *const *const usize);
     core::mem::transmute_copy(&*vtbl.add(idx))
 }
 
-unsafe fn release(obj: *mut c_void) {
+pub(crate) unsafe fn release(obj: *mut c_void) {
     if !obj.is_null() {
         let f: unsafe extern "system" fn(*mut c_void) -> u32 = method(obj, 2);
         f(obj);
