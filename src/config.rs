@@ -5,6 +5,7 @@
 use crate::audio::{list, Rules};
 use crate::engine::{Texts, Timing};
 use crate::fairy::Fairy;
+use crate::sound;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -39,6 +40,8 @@ pub struct Config {
     pub active_hours: Option<(u32, u32)>,
 
     pub sound: bool,
+    /// Usar el sonido de la hada elegida en vez de `sound_preset`.
+    pub sound_by_fairy: bool,
     /// Sonido integrado (índice en `sound::PRESETS`).
     pub sound_preset: u8,
     /// Volumen en %, 0–100.
@@ -139,6 +142,7 @@ impl Default for Config {
             gamepad_counts_as_activity: true,
             active_hours: None,
             sound: true,
+            sound_by_fairy: true,
             sound_preset: 0,
             sound_volume: 100,
             sound_file: String::new(),
@@ -223,7 +227,9 @@ active_hours = {hours}
 
 # ── Avisos ──
 sound = {snd}
-# Sonido integrado: 0 Campanita · 1 Destello · 2 Gota · 3 Arpa
+# Usar el sonido del hada elegida (Navi, Taya o Tael). Si es false, suena sound_preset.
+sound_by_fairy = {sbf}
+# Sonido integrado: 0 Campanita · 1 Destello · 2 Gota · 3 Arpa · 4 Taya · 5 Tael
 sound_preset = {preset}
 # Volumen de Navi en % (0-100)
 sound_volume = {vol}
@@ -276,6 +282,7 @@ hotkey_pause = {hk}
         gp = c.gamepad_counts_as_activity,
         hours = hours(c.active_hours),
         snd = c.sound,
+        sbf = c.sound_by_fairy,
         preset = c.sound_preset,
         vol = c.sound_volume,
         file = q(&c.sound_file),
@@ -377,7 +384,16 @@ pub fn parse(src: &str) -> (Config, Vec<String>) {
                 }
             }
             "sound" => boolean(v, &mut c.sound),
-            "sound_preset" => num(v, &mut c.sound_preset),
+            "sound_by_fairy" => boolean(v, &mut c.sound_by_fairy),
+            "sound_preset" => {
+                let mut p = c.sound_preset;
+                if num(v, &mut p) && (p as usize) < sound::PRESETS.len() {
+                    c.sound_preset = p;
+                    true
+                } else {
+                    false
+                }
+            }
             "sound_volume" => num(v, &mut c.sound_volume) && c.sound_volume <= 100,
             "sound_file" => set(&mut c.sound_file, v.to_string()),
             "welcome" => boolean(v, &mut c.welcome),
@@ -509,6 +525,15 @@ impl Config {
         ms(self.notice_sec * 1_000.0).max(2_000)
     }
 
+    /// Sonido que debe sonar: el del hada elegida o el integrado de la config.
+    pub fn effective_preset(&self) -> u8 {
+        if self.sound_by_fairy {
+            self.fairy.sound_preset()
+        } else {
+            self.sound_preset
+        }
+    }
+
     /// Cuadros por segundo de la animación propia, acotado a 1..=60.
     pub fn fairy_fps(&self) -> f32 {
         self.fairy_fps.clamp(1.0, 60.0) as f32
@@ -532,6 +557,7 @@ mod tests {
         c.idle_threshold_min = 0.33;
         c.overlay_position = Position::BottomRight;
         c.sound_preset = 2;
+        c.sound_by_fairy = false;
         c.sound_volume = 40;
         c.sound_file = r"C:\Users\yo\sonidos\hada #1.wav".into();
         c.fairy = Fairy::Taya;
@@ -543,6 +569,17 @@ mod tests {
         let (back, w) = parse(&render(&c));
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn effective_preset_follows_fairy_or_manual() {
+        let mut c = Config::default();
+        c.fairy = Fairy::Tael;
+        c.sound_by_fairy = true;
+        assert_eq!(c.effective_preset(), 5);
+        c.sound_by_fairy = false;
+        c.sound_preset = 2;
+        assert_eq!(c.effective_preset(), 2);
     }
 
     #[test]

@@ -413,9 +413,14 @@ fn build() {
     add("BUTTON", "Sonar cuando aparece Navi", ID_SOUND, s, Kind::Toggle, X0, y, X1 - X0, ROW);
     y += 48.0;
     label("Sonido de apertura", s, y);
-    combo(ID_PRESET, s, cx - 60.0, y, 200.0, &sound::PRESETS);
+    let mut items = vec!["Sonido del hada"];
+    items.extend(sound::PRESETS);
+    combo(ID_PRESET, s, cx - 60.0, y, 200.0, &items);
     add("BUTTON", "▶  Probar", ID_PLAY, s, Kind::Button, cx + 150.0, y, X1 - cx - 150.0, 34.0);
-    y += 48.0;
+    y += 38.0;
+    add("STATIC", "«Sonido del hada»: Navi, Taya y Tael tienen el suyo.",
+        -1, s, Kind::Muted, X0, y, X1 - X0, 20.0);
+    y += 34.0;
     label("Volumen", s, y);
     let vols: Vec<String> = VOLUMES.iter().map(|v| format!("{v} %")).collect();
     let vols: Vec<&str> = vols.iter().map(String::as_str).collect();
@@ -519,7 +524,7 @@ fn select_fairy(f: Fairy) {
 }
 
 /// Hada marcada en las tarjetas (Navi si no hay ninguna).
-fn selected_fairy() -> Fairy {
+fn fairy_sel() -> Fairy {
     Fairy::ALL
         .iter()
         .enumerate()
@@ -566,7 +571,13 @@ fn load(c: &Config, page: Option<usize>) {
     }
     if on(3) {
         set_toggle(ID_SOUND, c.sound);
-        set_combo(ID_PRESET, (c.sound_preset as usize).min(sound::PRESETS.len() - 1));
+        // Índice 0 = sonido del hada; 1.. = presets integrados.
+        let sel = if c.sound_by_fairy {
+            0
+        } else {
+            (c.sound_preset as usize + 1).min(sound::PRESETS.len())
+        };
+        set_combo(ID_PRESET, sel);
         // El volumen más cercano de la lista.
         let vi = VOLUMES
             .iter()
@@ -620,10 +631,15 @@ fn read() -> Result<Config, Invalid> {
         }
     }
     c.sound = get_toggle(ID_SOUND);
-    c.sound_preset = get_combo(ID_PRESET).min(sound::PRESETS.len() - 1) as u8;
+    let sel = get_combo(ID_PRESET);
+    c.sound_by_fairy = sel == 0;
+    // Con el sonido del hada se conserva el preset manual guardado para más tarde.
+    if sel > 0 {
+        c.sound_preset = (sel - 1).min(sound::PRESETS.len() - 1) as u8;
+    }
     c.sound_volume = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
     c.sound_file = get_text(ID_FILE).trim().to_string();
-    c.fairy = selected_fairy();
+    c.fairy = fairy_sel();
     c.fairy_png = get_text(ID_PNG).trim().to_string();
     c.fairy_fps = read_num(ID_FPS, "Cuadros por segundo", 1.0, 60.0)?;
     if c.fairy == Fairy::Custom && c.fairy_png.is_empty() {
@@ -735,13 +751,24 @@ fn on_command(id: i32, code: u32) {
         ID_FAIRY0..=603 => {
             if let Some(f) = Fairy::ALL.get((id - ID_FAIRY0) as usize) {
                 select_fairy(*f);
+                // Escuchar el hada recién elegida, si el sonido está activo y en modo automático.
+                if *f != Fairy::Custom && get_toggle(ID_SOUND) && get_combo(ID_PRESET) == 0 {
+                    let vol = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
+                    sound::play(f.sound_preset(), vol, "");
+                }
             }
         }
         ID_CHECKINS | ID_SOUND | ID_AUTOSTART | ID_WELCOME => set_toggle(id, !get_toggle(id)),
         ID_PLAY => {
-            let preset = get_combo(ID_PRESET) as u8;
             let vol = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
-            sound::play(preset, vol, get_text(ID_FILE).trim());
+            let sel = get_combo(ID_PRESET);
+            if sel == 0 {
+                // Igual que Navi: un .wav propio tiene prioridad sobre el sonido del hada.
+                sound::play(fairy_sel().sound_preset(), vol, get_text(ID_FILE).trim());
+            } else {
+                let preset = (sel - 1).min(sound::PRESETS.len() - 1) as u8;
+                sound::play(preset, vol, get_text(ID_FILE).trim());
+            }
         }
         ID_BROWSE => browse(ID_FILE, "Sonido WAV (*.wav)\0*.wav\0\0", "Elige un sonido para Navi", "Archivo elegido. Pruébalo con ▶."),
         ID_PNG_BROWSE => browse(ID_PNG, "Imagen PNG (*.png)\0*.png\0\0", "Elige la animación de tu hada", ""),
@@ -751,7 +778,7 @@ fn on_command(id: i32, code: u32) {
         }
         ID_PNG_CLEAR => {
             set_text(ID_PNG, "");
-            if selected_fairy() == Fairy::Custom {
+            if fairy_sel() == Fairy::Custom {
                 select_fairy(Fairy::Navi);
             }
             status("Se usará el hada elegida.", false);

@@ -50,6 +50,16 @@ impl Fairy {
         Fairy::ALL.into_iter().find(|f| f.key() == k)
     }
 
+    /// Sonido integrado que le corresponde (índice en `sound::PRESETS`).
+    pub fn sound_preset(self) -> u8 {
+        match self {
+            Fairy::Taya => 4,
+            Fairy::Tael => 5,
+            // Navi y Custom usan la campanita.
+            Fairy::Navi | Fairy::Custom => 0,
+        }
+    }
+
     pub fn style(self) -> Style {
         match self {
             Fairy::Taya => Style {

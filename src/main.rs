@@ -219,7 +219,7 @@ fn play_sound(c: &Config) {
     if c.sound {
         // Que el medidor de audio no tome la campanita como "video sonando".
         app(|a| a.sampler.own_sound_played());
-        sound::play(c.sound_preset, c.sound_volume, &c.sound_file);
+        sound::play(c.effective_preset(), c.sound_volume, &c.sound_file);
     }
 }
 

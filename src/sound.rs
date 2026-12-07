@@ -8,10 +8,17 @@ use windows_sys::Win32::Media::Audio::{
 };
 
 /// Nombres de los sonidos integrados, en orden de `sound_preset`.
-pub const PRESETS: [&str; 4] = ["Campanita (Navi)", "Destello", "Gota", "Arpa suave"];
+pub const PRESETS: [&str; 6] = ["Campanita (Navi)", "Destello", "Gota", "Arpa suave", "Taya", "Tael"];
 
 // Los buffers deben vivir mientras suenan (SND_ASYNC): se generan una vez y quedan estáticos.
-static CACHE: [OnceLock<Vec<u8>>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static CACHE: [OnceLock<Vec<u8>>; 6] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
 
 /// Reproduce el sonido de apertura: el archivo propio si existe, si no el integrado.
 /// `volume` en % ajusta el volumen de Navi en el mezclador de Windows (también para el archivo).
@@ -34,6 +41,8 @@ pub fn play(preset: u8, volume: u8, custom_file: &str) {
 /// (inicio s, frecuencia Hz, duración s)
 type Note = (f32, f32, f32);
 
+const RATE: u32 = 22_050;
+
 struct Voice {
     notes: &'static [Note],
     total: f32,
@@ -41,6 +50,12 @@ struct Voice {
     decay: f32,
     /// Peso de los armónicos (más = más brillante).
     bright: f32,
+    /// Profundidad relativa del vibrato (0 = sin vibrato).
+    vibrato: f32,
+    /// Velocidad del vibrato en Hz.
+    vib_rate: f32,
+    /// Ganancia extra para que los presets graves no suenen débiles.
+    gain: f32,
 }
 
 fn voice(preset: usize) -> Voice {
@@ -51,18 +66,56 @@ fn voice(preset: usize) -> Voice {
             total: 0.75,
             decay: 8.0,
             bright: 0.5,
+            vibrato: 0.0,
+            vib_rate: 0.0,
+            gain: 1.0,
         },
         2 => Voice {
             notes: &[(0.00, 1760.0, 0.20), (0.11, 1174.7, 0.40)],
             total: 0.6,
             decay: 11.0,
             bright: 0.15,
+            vibrato: 0.0,
+            vib_rate: 0.0,
+            gain: 1.0,
         },
         3 => Voice {
             notes: &[(0.00, 880.0, 0.7), (0.12, 1108.7, 0.7), (0.24, 1318.5, 0.7), (0.36, 1760.0, 0.9)],
             total: 1.3,
             decay: 4.5,
             bright: 0.25,
+            vibrato: 0.0,
+            vib_rate: 0.0,
+            gain: 1.0,
+        },
+        // Taya: trino rápido y luego dos notas ascendentes, brillante e inquieta.
+        4 => Voice {
+            notes: &[
+                (0.000, 2093.0, 0.09),
+                (0.045, 2349.3, 0.09),
+                (0.090, 2093.0, 0.09),
+                (0.135, 2349.3, 0.09),
+                (0.180, 2093.0, 0.09),
+                (0.225, 2349.3, 0.09),
+                (0.315, 2637.0, 0.15),
+                (0.465, 3136.0, 0.35),
+            ],
+            total: 0.95,
+            decay: 10.0,
+            bright: 0.45,
+            vibrato: 0.0,
+            vib_rate: 0.0,
+            gain: 1.0,
+        },
+        // Tael: grave y suave, con un vibrato apenas perceptible.
+        5 => Voice {
+            notes: &[(0.00, 523.25, 0.55), (0.26, 392.0, 0.85)],
+            total: 1.25,
+            decay: 3.2,
+            bright: 0.12,
+            vibrato: 0.006,
+            vib_rate: 5.5,
+            gain: 1.4,
         },
         // La original: dos frases cortas ascendentes, "¡hey!" + "¡escucha!".
         _ => Voice {
@@ -76,12 +129,15 @@ fn voice(preset: usize) -> Voice {
             total: 0.95,
             decay: 9.0,
             bright: 0.35,
+            vibrato: 0.0,
+            vib_rate: 0.0,
+            gain: 1.0,
         },
     }
 }
 
-fn build(preset: usize) -> Vec<u8> {
-    const RATE: u32 = 22_050;
+/// Sintetiza el preset sin recortar, para poder comprobar que no satura.
+fn synth(preset: usize) -> Vec<f32> {
     let v = voice(preset);
     let n = (RATE as f32 * v.total) as usize;
     let mut buf = vec![0f32; n];
@@ -97,11 +153,22 @@ fn build(preset: usize) -> Vec<u8> {
             let attack = (t / 0.005).min(1.0);
             let env = attack * (-t * v.decay).exp();
             let w = core::f32::consts::TAU * f * t;
+            // Con vibrato se modula la fase (no la frecuencia) para que el tono se mueva suave.
+            let phase = if v.vibrato > 0.0 {
+                w + (v.vibrato * f / v.vib_rate) * (core::f32::consts::TAU * v.vib_rate * t).sin()
+            } else {
+                w
+            };
             // Fundamental + armónicos suaves = timbre de campanita.
-            let s = w.sin() + v.bright * (2.0 * w).sin() + 0.12 * (3.01 * w).sin();
-            buf[idx] += 0.22 * env * s;
+            let s = phase.sin() + v.bright * (2.0 * phase).sin() + 0.12 * (3.01 * phase).sin();
+            buf[idx] += 0.22 * v.gain * env * s;
         }
     }
+    buf
+}
+
+fn build(preset: usize) -> Vec<u8> {
+    let buf = synth(preset);
     let pcm: Vec<i16> = buf.iter().map(|x| (x.clamp(-1.0, 1.0) * 32_000.0) as i16).collect();
     wav_bytes(RATE, &pcm)
 }
@@ -137,6 +204,15 @@ mod tests {
             assert_eq!(&w[8..12], b"WAVE");
             let len = u32::from_le_bytes([w[40], w[41], w[42], w[43]]) as usize;
             assert_eq!(w.len(), 44 + len);
+        }
+    }
+
+    #[test]
+    fn presets_do_not_saturate() {
+        for p in 0..super::PRESETS.len() {
+            let s = super::synth(p);
+            let peak = s.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak <= 1.0, "el preset {p} satura: {peak}");
         }
     }
 }
