@@ -14,6 +14,26 @@ Escrita en Rust sobre Win32 puro (solo depende de `windows-sys`): ~200 KB de eje
 - **Avisos en el globo**: al empezar una pausa, el hada lo dice en su globo y se cierra sola (o con un clic / `Ctrl+Shift` + flecha).
 - Registro de eventos en `%APPDATA%\navi\events.csv` y resumen del día en el menú.
 
+## Instalar
+
+Descarga `Navi-Setup-<versión>.exe` desde la página de Releases del repositorio.
+
+No pide permisos de administrador. Se instala en `%LOCALAPPDATA%\Navi` y ofrece iniciarse con Windows.
+
+**Aviso de SmartScreen:** Navi todavía no está firmado digitalmente, así que Windows puede mostrar *Windows protegió tu PC*. Para continuar: *Más información* › *Ejecutar de todos modos*.
+
+**Smart App Control:** si está activado (Seguridad de Windows › Control de aplicaciones y navegador), Windows no deja ejecutar programas sin firma y no hay botón para saltarlo. Por ahora la única opción es desactivarlo. Es una decisión de seguridad tuya; en versiones recientes de Windows se puede volver a activar desde el mismo lugar.
+
+**Comprobar la descarga:** el hash debe coincidir con el `.sha256` publicado junto al instalador.
+
+```
+Get-FileHash .\Navi-Setup-<versión>.exe -Algorithm SHA256
+```
+
+**Actualizar:** ejecuta el instalador nuevo. Cierra Navi solo y conserva tu configuración.
+
+**Desinstalar:** Configuración de Windows › Aplicaciones, o *Desinstalar Navi* en el menú Inicio. Pregunta si quieres borrar también la configuración y las estadísticas (`%APPDATA%\navi`); por defecto se conservan.
+
 ## Configuración
 
 Clic en **⋯** en el globo del hada, *Configuración…* en el ícono de la bandeja, o abrir `navi.exe` otra vez:
@@ -45,7 +65,7 @@ Los sonidos son originales y se sintetizan por código (sin archivos ni assets e
 
 Por defecto `sound_by_fairy = true`: Navi, Taya y Tael usan su propio sonido. Si lo pones en `false`, suena el preset indicado en `sound_preset`. En **Configuración › Sonido**, la primera opción del combo es **Sonido del hada**; elegir un preset concreto desactiva `sound_by_fairy`. Un `.wav` propio sigue teniendo prioridad.
 
-## Compilar
+## Compilar desde el código
 
 Requiere Rust (toolchain MSVC) y las Build Tools de Visual Studio con C++.
 `.cargo/config.toml` incrusta el manifiesto de Common Controls v6 (sin `build.rs`, porque Smart App Control bloquea los build scripts).
