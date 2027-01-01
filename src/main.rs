@@ -333,10 +333,12 @@ fn close_local() {
 }
 
 fn open_settings() {
-    let Some((hwnd, cfg)) = app(|a| (a.hwnd, a.cfg.clone())) else { return };
+    let Some((hwnd, cfg, last_app)) = app(|a| (a.hwnd, a.cfg.clone(), a.sampler.last_app())) else {
+        return;
+    };
     let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
     let hinst = unsafe { GetModuleHandleW(core::ptr::null()) };
-    settings::open(hinst, hwnd, cfg, scale);
+    settings::open(hinst, hwnd, cfg, scale, last_app);
 }
 
 /// Aviso que no debe tapar una pregunta del motor: si hay un globo con botones, se omite.
@@ -383,6 +385,7 @@ fn refresh_tray() {
                 Why::Media => "Navi · en silencio (estás viendo algo)".into(),
                 Why::Fullscreen => "Navi · en silencio (pantalla completa)".into(),
                 Why::OutOfHours => "Navi · fuera de horario".into(),
+                Why::App => "Navi · en silencio (usando un programa de la lista)".into(),
                 Why::None => tip,
             };
         }
@@ -561,6 +564,7 @@ impl App {
                 Why::Media => "estás viendo algo",
                 Why::Fullscreen => "pantalla completa",
                 Why::OutOfHours => "fuera de horario",
+                Why::App => "usando un programa de la lista",
                 Why::None => "",
             };
             return format!("Navi · en silencio ({why})");

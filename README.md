@@ -8,7 +8,7 @@ Escrita en Rust sobre Win32 puro (solo depende de `windows-sys`): ~200 KB de eje
 
 - **Alarma por inactividad**: tras unos minutos sin teclado/mouse/control suena una campanita y aparece el hada; repite unas veces y luego asume que te fuiste. Al volver te pregunta qué pasó.
 - **Check-ins**: cada ~35 min de uso activo pregunta "¿sigues enfocado?". Si estás cansado, te da una pausa corta.
-- **Silencio automático**: no molesta mientras ves video, juegas en pantalla completa, presentas o estás en "no molestar". La música no la silencia.
+- **Silencio automático**: no molesta mientras ves video, juegas en pantalla completa, presentas o estás en "no molestar". La música no la silencia. También puedes elegir programas que la callan mientras los usas (Configuración › Silencio).
 - **Pausa manual** desde la bandeja o con `Ctrl+Alt+N`.
 - **Respuesta con teclado**: `Ctrl+Shift` + flecha entra al globo del hada; luego `← →` y `Enter`.
 - **Avisos en el globo**: al empezar una pausa, el hada lo dice en su globo y se cierra sola (o con un clic / `Ctrl+Shift` + flecha).

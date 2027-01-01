@@ -35,6 +35,8 @@ pub struct Config {
     /// Qué apps de audio silencian a Navi (música no, video sí).
     pub audio_rules: Rules,
     pub suppress_on_fullscreen: bool,
+    /// Programas que silencian a Navi mientras son la ventana en primer plano.
+    pub quiet_apps: Vec<String>,
     pub gamepad_counts_as_activity: bool,
     /// "08:00-23:00" o vacío.
     pub active_hours: Option<(u32, u32)>,
@@ -139,6 +141,7 @@ impl Default for Config {
                 music_words: list(MUSIC_WORDS),
             },
             suppress_on_fullscreen: true,
+            quiet_apps: Vec::new(),
             gamepad_counts_as_activity: true,
             active_hours: None,
             sound: true,
@@ -220,6 +223,8 @@ music_title_words = {mwords}
 audio_hold_sec = {ahs}
 # Juegos en pantalla completa, presentaciones, modo "no molestar" de Windows
 suppress_on_fullscreen = {sof}
+# Programas que silencian a Navi mientras los usas (en primer plano), separados por coma
+quiet_apps = {quiet}
 # Mover el control/gamepad cuenta como actividad
 gamepad_counts_as_activity = {gp}
 # Horario en que Navi está activo (vacío = siempre). Ej: "08:00-23:00"
@@ -279,6 +284,7 @@ hotkey_pause = {hk}
         mwords = join(&r.music_words),
         ahs = c.audio_hold_sec,
         sof = c.suppress_on_fullscreen,
+        quiet = join(&c.quiet_apps),
         gp = c.gamepad_counts_as_activity,
         hours = hours(c.active_hours),
         snd = c.sound,
@@ -371,6 +377,7 @@ pub fn parse(src: &str) -> (Config, Vec<String>) {
             "video_title_words" => set(&mut c.audio_rules.video_words, list(v)),
             "music_title_words" => set(&mut c.audio_rules.music_words, list(v)),
             "suppress_on_fullscreen" => boolean(v, &mut c.suppress_on_fullscreen),
+            "quiet_apps" => set(&mut c.quiet_apps, list(v)),
             "gamepad_counts_as_activity" => boolean(v, &mut c.gamepad_counts_as_activity),
             "active_hours" => {
                 if v.is_empty() {
@@ -468,7 +475,7 @@ fn boolean(v: &str, dst: &mut bool) -> bool {
 }
 
 /// "08:00-23:00" → minutos desde medianoche (inicio, fin).
-fn parse_hours(v: &str) -> Option<(u32, u32)> {
+pub fn parse_hours(v: &str) -> Option<(u32, u32)> {
     let (a, b) = v.split_once('-')?;
     Some((hm(a.trim())?, hm(b.trim())?))
 }
@@ -564,6 +571,7 @@ mod tests {
         c.fairy_png = r"C:\x\mi hada #2.png".into();
         c.fairy_fps = 8.0;
         c.active_hours = Some((8 * 60, 23 * 60 + 30));
+        c.quiet_apps = list("Juego.EXE, obs64.exe");
         c.texts.alarm_body = "¡Oye! {min} min # sin moverte".into();
         c.texts.btn_tired = "Uf, pausa".into();
         let (back, w) = parse(&render(&c));

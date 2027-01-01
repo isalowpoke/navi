@@ -1,6 +1,6 @@
 //! Ventana de configuración (se abre con ⋯ en el globo o desde el ícono de la bandeja).
 //! Win32 puro con controles nativos pintados en el mismo azul oscuro del globo:
-//! barra lateral con 5 páginas (General · Mensajes · Botones · Sonido · Hada).
+//! barra lateral con 6 páginas (General · Silencio · Mensajes · Botones · Sonido · Hada).
 //! Al guardar escribe config.toml y avisa a la ventana principal con `WM_SETTINGS`.
 //! Nunca toca el estado de la app directamente: trabaja sobre una copia de la config.
 
@@ -54,6 +54,16 @@ const ID_PREVIEW: i32 = 110;
 const ID_AUTOSTART: i32 = 111;
 const ID_WELCOME: i32 = 112;
 
+// Página Silencio.
+const ID_SUPPRESS_AUDIO: i32 = 113;
+const ID_SUPPRESS_FULL: i32 = 114;
+const ID_GAMEPAD: i32 = 115;
+const ID_ACTIVE_HOURS: i32 = 116;
+const ID_QUIET_APPS: i32 = 117;
+const ID_ADD_LAST_APP: i32 = 118;
+const ID_MUSIC_APPS: i32 = 119;
+const ID_LAST_APP: i32 = 120;
+
 /// Cajas de texto de mensajes y botones: ID_TEXT0 + índice en `Texts::KEYS`.
 const ID_TEXT0: i32 = 200;
 
@@ -73,7 +83,7 @@ const ID_PNG_CLEAR: i32 = 612;
 const ID_FPS: i32 = 613;
 const ID_PREVIEW_FAIRY: i32 = 614;
 
-const PAGES: [&str; 5] = ["General", "Mensajes", "Botones", "Sonido", "Hada"];
+const PAGES: [&str; 6] = ["General", "Silencio", "Mensajes", "Botones", "Sonido", "Hada"];
 const VOLUMES: [u8; 4] = [100, 75, 50, 25];
 
 /// Filas de la página Mensajes: (situación, prefijo de clave).
@@ -147,6 +157,8 @@ struct St {
     ctls: Vec<Ctl>,
     /// Config de partida: los campos que la ventana no edita se conservan tal cual.
     base: Config,
+    /// Programa detectado antes de abrir la ventana (botón de la página Silencio).
+    last_app: Option<String>,
     status_err: bool,
     font: HFONT,
     font_bold: HFONT,
@@ -187,9 +199,13 @@ const ROW: f32 = 32.0;
 const FOOT_Y: f32 = WIN_H - 56.0;
 
 /// Abre la ventana (o la trae al frente si ya estaba abierta).
-pub fn open(hinst: HINSTANCE, main: HWND, cfg: Config, sc: f32) {
+pub fn open(hinst: HINSTANCE, main: HWND, cfg: Config, sc: f32, last_app: Option<String>) {
     let existing = hwnd();
     if !existing.is_null() {
+        // Reabrir actualiza el último programa detectado sin perder lo editado.
+        with(|s| s.last_app = last_app);
+        let label = last_app_text();
+        set_text(ID_LAST_APP, &label);
         unsafe {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
@@ -243,6 +259,7 @@ pub fn open(hinst: HINSTANCE, main: HWND, cfg: Config, sc: f32) {
             page: 0,
             ctls: Vec::new(),
             base: cfg.clone(),
+            last_app,
             status_err: false,
             font: font(15.0 * sc, FW_NORMAL as i32),
             font_bold: font(15.0 * sc, FW_SEMIBOLD as i32),
@@ -310,7 +327,9 @@ fn add(class: &str, text: &str, id: i32, page: i8, kind: Kind, x: f32, y: f32, w
         SendMessageW(hwnd, WM_SETFONT, f as WPARAM, 0);
         match kind {
             Kind::Edit => {
-                SendMessageW(hwnd, EM_LIMITTEXT, 200, 0);
+                // Las listas de programas pueden ser largas.
+                let limit = if id == ID_QUIET_APPS || id == ID_MUSIC_APPS { 1000 } else { 200 };
+                SendMessageW(hwnd, EM_LIMITTEXT, limit, 0);
             }
             Kind::Combo => {
                 SetWindowTheme(hwnd, wide("DarkMode_CFD").as_ptr(), core::ptr::null());
@@ -385,8 +404,35 @@ fn build() {
     y += step + 4.0;
     add("BUTTON", "Vista previa del globo", ID_PREVIEW, g, Kind::Button, X0, y, 210.0, 34.0);
 
+    // ── Silencio ──
+    let q = 1i8;
+    let mut y = 20.0;
+    add("BUTTON", "Callar si hay video o audio (la música no cuenta)", ID_SUPPRESS_AUDIO, q, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += 40.0;
+    add("BUTTON", "Callar en pantalla completa, juegos o presentaciones", ID_SUPPRESS_FULL, q, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += 40.0;
+    add("BUTTON", "Contar el control (gamepad) como actividad", ID_GAMEPAD, q, Kind::Toggle, X0, y, X1 - X0, ROW);
+    y += 44.0;
+    label("Horario activo (vacío = siempre)", q, y);
+    edit(ID_ACTIVE_HOURS, q, cx, y, 140.0);
+    y += 42.0;
+    add("STATIC", "Callar mientras uso estos programas", -1, q, Kind::Label, X0, y, X1 - X0, 22.0);
+    y += 24.0;
+    add("STATIC", "Nombres .exe separados por coma. Navi se calla mientras uno de ellos es la ventana que estás usando.",
+        -1, q, Kind::Help, X0, y, X1 - X0, 36.0);
+    y += 40.0;
+    edit(ID_QUIET_APPS, q, X0, y, X1 - X0);
+    y += 38.0;
+    add("BUTTON", "+ Agregar el último programa que usé", ID_ADD_LAST_APP, q, Kind::Button, X0, y, 280.0, 34.0);
+    y += 40.0;
+    add("STATIC", &last_app_text(), ID_LAST_APP, q, Kind::Muted, X0, y, X1 - X0, 22.0);
+    y += 30.0;
+    add("STATIC", "Apps de música (no callan a Navi)", -1, q, Kind::Label, X0, y, X1 - X0, 22.0);
+    y += 26.0;
+    edit(ID_MUSIC_APPS, q, X0, y, X1 - X0);
+
     // ── Mensajes ──
-    let m = 1i8;
+    let m = 2i8;
     add("STATIC", "Título y mensaje.   {min} minutos · {n} alarma actual · {max} total de alarmas",
         -1, m, Kind::Muted, X0, 14.0, X1 - X0, 24.0);
     let tw = 170.0;
@@ -398,7 +444,7 @@ fn build() {
     }
 
     // ── Botones ──
-    let b = 2i8;
+    let b = 3i8;
     add("STATIC", "Lo que dice cada botón.   {min} = duración de la pausa",
         -1, b, Kind::Muted, X0, 14.0, X1 - X0, 24.0);
     for (i, (name, key)) in BUTTONS.iter().enumerate() {
@@ -408,7 +454,7 @@ fn build() {
     }
 
     // ── Sonido ──
-    let s = 3i8;
+    let s = 4i8;
     let mut y = 24.0;
     add("BUTTON", "Sonar cuando aparece Navi", ID_SOUND, s, Kind::Toggle, X0, y, X1 - X0, ROW);
     y += 48.0;
@@ -436,7 +482,7 @@ fn build() {
         -1, s, Kind::Muted, X0, y, X1 - X0, 22.0);
 
     // ── Hada ──
-    let h = 4i8;
+    let h = 5i8;
     let cw = (X1 - X0 - 3.0 * 12.0) / 4.0;
     for (i, fairy) in Fairy::ALL.iter().enumerate() {
         let x = X0 + i as f32 * (cw + 12.0);
@@ -477,9 +523,9 @@ fn text_id(key: &str) -> i32 {
 
 fn page_of_key(key: &str) -> i8 {
     if key.starts_with("msg_") {
-        1
-    } else {
         2
+    } else {
+        3
     }
 }
 
@@ -545,6 +591,20 @@ fn num(v: f64) -> String {
     format!("{v}")
 }
 
+fn hours_text(h: Option<(u32, u32)>) -> String {
+    match h {
+        Some((a, b)) => format!("{:02}:{:02}-{:02}:{:02}", a / 60, a % 60, b / 60, b % 60),
+        None => String::new(),
+    }
+}
+
+fn last_app_text() -> String {
+    match with(|s| s.last_app.clone()).flatten() {
+        Some(exe) => format!("Último programa: {exe}"),
+        None => "Último programa: —".into(),
+    }
+}
+
 /// Carga los valores en los controles (todas las páginas o solo una).
 fn load(c: &Config, page: Option<usize>) {
     let on = |p: usize| page.is_none_or(|x| x == p);
@@ -564,12 +624,21 @@ fn load(c: &Config, page: Option<usize>) {
         set_toggle(ID_AUTOSTART, if page.is_some() { true } else { crate::autostart::is_enabled() });
         set_toggle(ID_WELCOME, c.welcome);
     }
+    if on(1) {
+        set_toggle(ID_SUPPRESS_AUDIO, c.suppress_on_audio);
+        set_toggle(ID_SUPPRESS_FULL, c.suppress_on_fullscreen);
+        set_toggle(ID_GAMEPAD, c.gamepad_counts_as_activity);
+        set_text(ID_ACTIVE_HOURS, &hours_text(c.active_hours));
+        set_text(ID_QUIET_APPS, &c.quiet_apps.join(", "));
+        set_text(ID_MUSIC_APPS, &c.audio_rules.music_apps.join(", "));
+        set_text(ID_LAST_APP, &last_app_text());
+    }
     for key in Texts::KEYS {
         if on(page_of_key(key) as usize) {
             set_text(text_id(key), c.texts.get(key).map(String::as_str).unwrap_or(""));
         }
     }
-    if on(3) {
+    if on(4) {
         set_toggle(ID_SOUND, c.sound);
         // Índice 0 = sonido del hada; 1.. = presets integrados.
         let sel = if c.sound_by_fairy {
@@ -588,7 +657,7 @@ fn load(c: &Config, page: Option<usize>) {
         set_combo(ID_VOLUME, vi);
         set_text(ID_FILE, &c.sound_file);
     }
-    if on(4) {
+    if on(5) {
         select_fairy(c.fairy);
         set_text(ID_PNG, &c.fairy_png);
         set_text(ID_FPS, &num(c.fairy_fps));
@@ -620,6 +689,20 @@ fn read() -> Result<Config, Invalid> {
     c.prompt_timeout_sec = read_num(ID_TIMEOUT, "Espera del globo", 5.0, 3600.0)?;
     c.notice_sec = read_num(ID_NOTICE, "Duración de los avisos", 2.0, 600.0)?;
     c.welcome = get_toggle(ID_WELCOME);
+    c.suppress_on_audio = get_toggle(ID_SUPPRESS_AUDIO);
+    c.suppress_on_fullscreen = get_toggle(ID_SUPPRESS_FULL);
+    c.gamepad_counts_as_activity = get_toggle(ID_GAMEPAD);
+    let hours = get_text(ID_ACTIVE_HOURS).trim().to_string();
+    c.active_hours = if hours.is_empty() {
+        None
+    } else {
+        match config::parse_hours(&hours) {
+            Some(h) => Some(h),
+            None => return Err((ID_ACTIVE_HOURS, "Horario activo: usa el formato 08:00-23:00.".into())),
+        }
+    };
+    c.quiet_apps = crate::audio::list(&get_text(ID_QUIET_APPS));
+    c.audio_rules.music_apps = crate::audio::list(&get_text(ID_MUSIC_APPS));
     for key in Texts::KEYS {
         let id = text_id(key);
         let v = get_text(id).trim().to_string();
@@ -758,7 +841,23 @@ fn on_command(id: i32, code: u32) {
                 }
             }
         }
-        ID_CHECKINS | ID_SOUND | ID_AUTOSTART | ID_WELCOME => set_toggle(id, !get_toggle(id)),
+        ID_CHECKINS | ID_SOUND | ID_AUTOSTART | ID_WELCOME | ID_SUPPRESS_AUDIO | ID_SUPPRESS_FULL
+        | ID_GAMEPAD => set_toggle(id, !get_toggle(id)),
+        ID_ADD_LAST_APP => {
+            let Some(exe) = with(|s| s.last_app.clone()).flatten() else {
+                status("Aún no sé qué programa usaste: cámbiate a él y vuelve a abrir Configuración.", false);
+                return;
+            };
+            let cur = get_text(ID_QUIET_APPS);
+            if crate::audio::list(&cur).contains(&exe.to_lowercase()) {
+                status(&format!("{exe} ya está en la lista"), false);
+            } else {
+                let cur = cur.trim().trim_end_matches(',').trim_end();
+                let next = if cur.is_empty() { exe.clone() } else { format!("{cur}, {exe}") };
+                set_text(ID_QUIET_APPS, &next);
+                status(&format!("Agregado: {exe} (falta Guardar)"), false);
+            }
+        }
         ID_PLAY => {
             let vol = VOLUMES[get_combo(ID_VOLUME).min(VOLUMES.len() - 1)];
             let sel = get_combo(ID_PRESET);

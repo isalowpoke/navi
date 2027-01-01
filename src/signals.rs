@@ -12,6 +12,9 @@ use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+};
 
 pub fn now_ms() -> u64 {
     unsafe { GetTickCount64() }
@@ -32,6 +35,7 @@ pub enum Why {
     Media,
     Fullscreen,
     OutOfHours,
+    App,
 }
 
 /// Duración durante la cual el audio se atribuye a la campanita de Navi (respaldo por si
@@ -39,6 +43,15 @@ pub enum Why {
 const OWN_SOUND_MS: u64 = 3_000;
 /// Cada cuánto se vuelven a leer los títulos de las ventanas del navegador.
 const BROWSER_RECHECK_MS: u64 = 2_000;
+/// Ventanas del shell (barra de tareas, bandeja, escritorio) que no cuentan como "programa usado".
+const SHELL_CLASSES: [&str; 6] = [
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Progman",
+    "WorkerW",
+];
 
 pub struct Sampler {
     pads: [Pad; 4],
@@ -51,6 +64,8 @@ pub struct Sampler {
     last_media_at: Option<u64>,
     own_sound_until: u64,
     own_pid: u32,
+    /// Exe del último primer plano que no era de Navi (lo usa el botón de Configuración).
+    last_app: Option<String>,
     pub why: Why,
 }
 
@@ -74,7 +89,36 @@ impl Sampler {
             last_media_at: None,
             own_sound_until: 0,
             own_pid: audio::own_pid(),
+            last_app: None,
             why: Why::None,
+        }
+    }
+
+    /// Último programa que tuvo el primer plano (excepto Navi). Se actualiza siempre,
+    /// aunque `quiet_apps` esté vacío, porque el botón de Configuración lo necesita.
+    pub fn last_app(&self) -> Option<String> {
+        self.last_app.clone()
+    }
+
+    fn update_last_app(&mut self, now: u64) {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return;
+            }
+            let mut buf = [0u16; 128];
+            let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if n > 0 && is_shell_class(&String::from_utf16_lossy(&buf[..n as usize])) {
+                return;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == self.own_pid {
+                return;
+            }
+            if let Some(exe) = self.exes.get(pid, now) {
+                self.last_app = Some(exe);
+            }
         }
     }
 
@@ -93,11 +137,17 @@ impl Sampler {
             }
         }
 
+        self.update_last_app(now);
         self.why = Why::None;
         if let Some(h) = cfg.active_hours {
             let st = local_time();
             if !in_hours(h, st.wHour as u32 * 60 + st.wMinute as u32) {
                 self.why = Why::OutOfHours;
+            }
+        }
+        if self.why == Why::None && !cfg.quiet_apps.is_empty() {
+            if self.last_app.as_deref().is_some_and(|exe| app_is_quiet(exe, &cfg.quiet_apps)) {
+                self.why = Why::App;
             }
         }
         if self.why == Why::None && cfg.suppress_on_fullscreen && windows_busy() {
@@ -213,4 +263,39 @@ fn windows_busy() -> bool {
     let hr = unsafe { SHQueryUserNotificationState(&mut st) };
     hr >= 0
         && matches!(st, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME)
+}
+
+/// ¿El ejecutable (comparado en minúsculas) está en la lista de programas que silencian?
+fn app_is_quiet(exe: &str, list: &[String]) -> bool {
+    let exe = exe.to_lowercase();
+    list.iter().any(|q| q.to_lowercase() == exe)
+}
+
+/// ¿La clase de ventana pertenece a la barra de tareas, bandeja o escritorio?
+fn is_shell_class(class: &str) -> bool {
+    SHELL_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(class))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_apps_match_in_lowercase() {
+        let list = vec!["juego.exe".to_string(), "obs64.exe".to_string()];
+        assert!(app_is_quiet("Juego.EXE", &list));
+        assert!(app_is_quiet("obs64.exe", &list));
+        assert!(!app_is_quiet("notepad.exe", &list));
+        assert!(!app_is_quiet("notepad.exe", &[]));
+    }
+
+    #[test]
+    fn shell_windows_are_ignored() {
+        for c in SHELL_CLASSES {
+            assert!(is_shell_class(c));
+        }
+        assert!(is_shell_class("shell_traywnd"));
+        assert!(!is_shell_class("Notepad"));
+        assert!(!is_shell_class(""));
+    }
 }
